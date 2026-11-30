@@ -32,6 +32,7 @@ class Canvas(QWidget):
     shapeVisibilityChanged = pyqtSignal(object, bool)
     drawingPolygon = pyqtSignal(bool)
     imageNavigationRequested = pyqtSignal(int)
+    cursorPositionChanged = pyqtSignal(int, int)
 
     hideRRect = pyqtSignal(bool)
     hideNRect = pyqtSignal(bool)
@@ -287,11 +288,8 @@ class Canvas(QWidget):
             ev.accept()
             return
 
-        # Update coordinates in status bar if image is opened
-        window = self.parent().window()
-        if window.filePath is not None:
-            self.parent().window().labelCoordinates.setText(
-                'X: %d; Y: %d' % (pos.x(), pos.y()))
+        if self.pixmap and not self.pixmap.isNull():
+            self.cursorPositionChanged.emit(int(pos.x()), int(pos.y()))
 
         # Polygon drawing.
         if self.drawing():

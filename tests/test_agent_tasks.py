@@ -10,10 +10,10 @@ import unittest
 from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
-from PyQt5.QtCore import QPoint, Qt
-from PyQt5.QtGui import QImage
+from PyQt5.QtCore import QEvent, QItemSelectionModel, QPoint, QPointF, Qt
+from PyQt5.QtGui import QImage, QMouseEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QMessageBox
 import labelImg
 from libs.agent_tasks import AgentQueue, AgentTaskClock, digest, project_image_name
 from libs.pascal_voc_io import PascalVocReader
@@ -64,6 +64,7 @@ class AgentTests(unittest.TestCase):
         self.w.annotationScanTimer.stop()
         self.w.annotationFormat='yolo_obb'
         self.s=self.w.agentSession
+        self.addCleanup(self.discard_review)
         self.db=str(root/'test.sqlite3')
         self.s.queue=AgentQueue(self.db,self.s.context())
         self.box=dict(class_id=1,cx=55,cy=40,w=30,h=10,angle_deg=30)
@@ -141,6 +142,233 @@ class AgentTests(unittest.TestCase):
         return self.call('submit_and_next',outcome=outcome,
                          **{k:info[k] for k in ('task_id','image_token','image_revision')},**kw)
 
+    def test_rework_whole_batch_starts_without_a_popup_and_backs_up_only_agent_outputs(self):
+        first = self.start(count=4)
+        second = self.submit(first, 'annotated', boxes=[self.box])
+        third = self.submit(second, 'annotated', boxes=[self.box])
+        old_first = (self.labels / '0.txt').read_bytes()
+        manual_edit = b'0 0.1 0.1 0.4 0.1 0.4 0.5 0.1 0.5\n'
+        (self.labels / '1.txt').write_bytes(manual_edit)
+        # A human label that appears on a previously pending frame is not in scope.
+        (self.labels / '3.txt').write_bytes(manual_edit)
+        with patch.object(QMessageBox, 'exec_', side_effect=AssertionError('Unexpected approval')):
+            replacement = self.call('request_rework', task_id=first['task_id'], scope='all',
+                                    instructions='Use the corrected class and tighten the boxes.',
+                                    classes=['apple'])
+        self.assertEqual(replacement['task_id'], replacement['rework_id'])
+        self.assertEqual(first['task_id'], replacement['source_task_id'])
+        self.assertEqual(4, self.call('task_status')['total'])
+        self.assertEqual(old_first, (self.labels / '0.txt').read_bytes())
+        self.assertFalse(Path(self.s.queue.backup_root).exists())
+        self.assertEqual(replacement, self.call('start_rework', rework_id=replacement['rework_id']))
+        self.assertNotEqual(first['task_id'], replacement['task_id'])
+        self.assertEqual('0.png', replacement['image'])
+        self.assertEqual(1, replacement['previous_annotations'][0]['class_id'])
+        self.assertEqual(4, len(replacement['previous_annotations'][0]['corners']))
+        with self.assertRaisesRegex(ValueError, 'inactive'):
+            self.submit(third, 'annotated', boxes=[self.box])
+        fixed = dict(self.box, class_id=0, cx=48)
+        self.assertEqual(1, self.preview(replacement, 1, fixed)['preview_count'])
+        with patch.object(self.s.queue, 'backup_label', side_effect=OSError('no space')):
+            with self.assertRaises(OSError):
+                self.submit(replacement, 'annotated', boxes=[fixed])
+        self.assertEqual(old_first, (self.labels / '0.txt').read_bytes())
+        next_frame = self.submit(replacement, 'annotated', boxes=[fixed])
+        self.assertEqual('2.png', next_frame['image'])
+        new_label = (self.labels / '0.txt').read_bytes()
+        self.assertNotEqual(old_first, new_label)
+        self.assertEqual(b'0', new_label.split()[0])
+        self.assertAlmostEqual(.48, sum(map(float, new_label.split()[1::2])) / 4)
+        backup = Path(self.s.queue.backup_root) / replacement['task_id'] / '0.txt.bak'
+        self.assertEqual(old_first, backup.read_bytes())
+        self.assertEqual(manual_edit, (self.labels / '1.txt').read_bytes())
+        done = self.submit(next_frame, 'empty')
+        self.assertTrue(done['complete'])
+        self.assertEqual(['1.png'], done['protected_images'])
+        self.assertEqual(2, done['skipped'])
+        self.assertEqual(manual_edit, (self.labels / '3.txt').read_bytes())
+
+    def test_manually_selected_existing_labels_can_be_reworked_but_review_preserves_original(self):
+        old = b'1 0.2 0.2 0.5 0.2 0.5 0.5 0.2 0.5\n'
+        for i in (0, 1, 2):
+            (self.labels / ('%d.txt' % i)).write_bytes(old)
+        self.s.stage_selection([str(self.images / '0.png'), str(self.images / '1.png')],
+                               rework=True)
+        self.assertEqual('rework', self.call('task_status')['staged_mode'])
+        with patch.object(QMessageBox, 'exec_', side_effect=AssertionError('Unexpected approval')):
+            first = self.start(use_staged=True)
+        self.assertEqual('0.png', first['image'])
+        self.assertFalse(hasattr(self.s.monitor, 'rework_button'))
+        self.assertEqual(old, (self.labels / '0.txt').read_bytes())
+        second = self.submit(first, 'annotated', boxes=[dict(self.box, cx=65)])
+        self.assertEqual('1.png', second['image'])
+        done = self.submit(second, 'review', reason='新规则下位置无法确认')
+        self.assertTrue(done['complete'])
+        backups = Path(self.s.queue.backup_root) / first['task_id']
+        self.assertEqual(old, (backups / '0.txt.bak').read_bytes())
+        self.assertFalse((backups / '1.txt.bak').exists())
+        self.assertEqual(old, (self.labels / '1.txt').read_bytes())
+        self.assertEqual(old, (self.labels / '2.txt').read_bytes())
+
+    def test_stopped_rework_does_not_restart_and_an_external_change_is_protected(self):
+        old = b'1 0.2 0.2 0.5 0.2 0.5 0.5 0.2 0.5\n'
+        target = self.labels / '0.txt'
+        target.write_bytes(old)
+        path = str(self.images / '0.png')
+        self.s.stage_selection([path], rework=True)
+        first = self.start(use_staged=True)
+        self.s.stop_task()
+        with self.assertRaisesRegex(ValueError, 'not active'):
+            self.call('start_rework', rework_id=first['rework_id'])
+        with self.assertRaisesRegex(ValueError, 'inactive'):
+            self.submit(first, 'annotated', boxes=[self.box])
+        self.assertEqual(old, target.read_bytes())
+
+        self.s.stage_selection([path], rework=True)
+        target.write_bytes(b'')
+        done = self.start(use_staged=True)
+        self.assertTrue(done['complete'])
+        self.assertEqual(['0.png'], done['protected_images'])
+        self.assertEqual(b'', target.read_bytes())
+        self.assertFalse(Path(self.s.queue.backup_root).exists())
+
+    def click_task_image(self, seq):
+        files = self.s.monitor.files
+        item = files.item(seq)
+        files.scrollToItem(item)
+        self.app.processEvents()
+        QTest.mouseClick(files.viewport(), Qt.LeftButton,
+                         pos=files.visualItemRect(item).center())
+        self.app.processEvents()
+
+    def discard_review(self):
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.Discard):
+            self.s.monitor.closeReview()
+
+    def test_review_completed_box_in_task_window_while_agent_keeps_working(self):
+        first = self.start(count=3)
+        second = self.submit(first, 'annotated', boxes=[self.box])
+        monitor = self.s.monitor
+        self.click_task_image(1)
+        self.assertIsNone(monitor.review.doc)
+        self.click_task_image(0)
+        editor = monitor.review
+        self.assertIs(editor, monitor.views.currentWidget())
+        self.assertEqual('0.png', Path(editor.doc.path).name)
+        self.assertEqual('3.png', Path(self.w.filePath).name)
+        self.assertFalse(self.w.canvas.shapes)
+        self.assertEqual('pipe_row', editor.canvas.shapes[0].label)
+
+        editor.canvas.selectShape(editor.canvas.shapes[0])
+        editor.classes.setCurrentText('apple')
+        editor.rename_button.click()
+        self.assertTrue(editor.dirty)
+        self.assertEqual('apple', editor.canvas.shapes[0].label)
+        self.assertEqual(b'1', (self.labels / '0.txt').read_bytes().split()[0])
+
+        self.preview(second, 1, self.box)
+        self.assertEqual(1, len(monitor.preview.boxes))
+        third = self.submit(second, 'annotated', boxes=[self.box])
+        self.assertEqual('2.png', third['image'])
+        self.assertEqual(0, monitor.files.currentRow())
+        self.assertIs(editor, monitor.views.currentWidget())
+        self.assertTrue(editor.dirty)
+        self.assertTrue(editor.save())
+        saved = (self.labels / '0.txt').read_bytes()
+        self.assertEqual(b'0', saved.split()[0])
+        self.assertEqual(9, len(saved.split()))
+        self.submit(first, 'annotated', boxes=[self.box])
+        self.assertEqual(saved, (self.labels / '0.txt').read_bytes())
+
+        monitor.review.live_button.click()
+        self.assertIs(monitor.preview, monitor.views.currentWidget())
+        self.assertEqual(third['task_id'], self.s.active)
+        self.assertEqual('3.png', Path(self.w.filePath).name)
+        self.preview(third, 1, self.box)
+        self.assertTrue(self.submit(third, 'empty')['complete'])
+
+    def test_review_draft_survives_task_completion_and_checks_external_changes(self):
+        first = self.start(count=2)
+        second = self.submit(first, 'annotated', boxes=[self.box])
+        self.click_task_image(0)
+        monitor = self.s.monitor
+        editor = monitor.review
+        editor.canvas.selectShape(editor.canvas.shapes[0])
+        editor.delete_button.click()
+        self.assertTrue(editor.dirty)
+        self.assertTrue(self.submit(second, 'empty')['complete'])
+        self.assertIs(editor, monitor.views.currentWidget())
+        self.assertTrue(editor.dirty)
+        self.assertTrue(self.w.fileModel.isAgentLockedPath(str(self.images / '0.png')))
+        self.assertFalse(self.w.fileModel.isAgentLockedPath(str(self.images / '1.png')))
+
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.Cancel):
+            self.click_task_image(1)
+            self.assertEqual(0, monitor.files.currentRow())
+            self.assertIs(editor, monitor.views.currentWidget())
+        path = self.labels / '0.txt'
+        path.write_bytes(b'')
+        self.assertFalse(editor.save())
+        self.assertEqual(b'', path.read_bytes())
+        self.assertTrue(editor.dirty)
+        with patch.object(QMessageBox, 'question', return_value=QMessageBox.Discard):
+            self.assertTrue(monitor.closeReview())
+        self.assertFalse(self.w.fileModel.isAgentLockedPath(str(self.images / '0.png')))
+
+    def test_task_review_can_add_box_to_uncertain_frame_in_original_xml_format(self):
+        self.s.queue.db.close()
+        self.w.annotationFormat = 'xml'
+        self.s.queue = AgentQueue(self.db, self.s.context())
+        first = self.start(count=2)
+        second = self.submit(first, 'review', reason='occlusion')
+        self.click_task_image(0)
+        editor = self.s.monitor.review
+        self.assertEqual('0.png', Path(editor.doc.path).name)
+        self.assertFalse(editor.canvas.shapes)
+        self.assertFalse((self.labels / '0.xml').exists())
+        editor.classes.setCurrentText('pipe_row')
+        canvas = editor.canvas
+        editor.draw_button.click()
+        start, end = (((point + canvas.offsetToCenter()) * canvas.scale).toPoint()
+                      for point in (QPointF(20, 20), QPointF(60, 55)))
+        QTest.mousePress(canvas, Qt.LeftButton, pos=start)
+        QApplication.sendEvent(canvas, QMouseEvent(
+            QEvent.MouseMove, QPointF(end), Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+        QTest.mouseRelease(canvas, Qt.LeftButton, pos=end)
+        self.assertEqual(1, len(canvas.shapes))
+        self.assertTrue(editor.save())
+        written = PascalVocReader(str(self.labels / '0.xml'), strict=True)
+        self.assertEqual('pipe_row', written.getShapes()[0][0])
+        self.assertEqual(1, self.w.fileModel.annotationCount(self.w.fileModel.index(0)))
+        self.assertEqual(second['task_id'], self.s.active)
+        self.assertEqual('2.png', Path(self.w.filePath).name)
+        self.assertFalse((self.labels / '0.txt').exists())
+
+    def test_review_refuses_a_completed_image_already_open_on_main_canvas(self):
+        first = self.start(count=1)
+        self.assertTrue(self.submit(first, 'annotated', boxes=[self.box])['complete'])
+        self.w.filesm.setCurrentIndex(self.w.fileModel.index(0),
+                                      QItemSelectionModel.ClearAndSelect)
+        self.assertEqual('0.png', Path(self.w.filePath).name)
+        self.click_task_image(0)
+        self.assertIsNone(self.s.monitor.review.doc)
+        self.assertTrue(self.s.monitor.review_hint.isVisible())
+        self.assertEqual('pipe_row', self.w.canvas.shapes[0].label)
+
+    def test_resuming_same_task_keeps_review_and_resumes_from_next_frame(self):
+        first = self.start(count=2)
+        self.submit(first, 'annotated', boxes=[self.box])
+        self.click_task_image(0)
+        editor = self.s.monitor.review
+        editor.canvas.selectShape(editor.canvas.shapes[0])
+        editor.delete_boxes()
+        self.s.stop_task()
+        next_frame = self.call('start_task', resume_task_id=first['task_id'])
+        self.assertEqual('1.png', next_frame['image'])
+        self.assertEqual('0.png', Path(editor.doc.path).name)
+        self.assertTrue(editor.dirty)
+        self.assertIs(editor, self.s.monitor.views.currentWidget())
+
     def test_mouse_frame_selection_and_right_click_stages_all_rows(self):
         self.w.resize(1000,800)
         self.w.show()
@@ -155,7 +383,9 @@ class AgentTests(unittest.TestCase):
         QTest.mousePress(view.viewport(),Qt.RightButton,Qt.NoModifier,last)
         self.assertEqual([1,2,3],sorted(i.row() for i in self.w.filesm.selectedIndexes()))
         def choose(*_):
-            self.w.fileListContextMenu.actions()[-1].trigger()
+            actions = self.w.fileListContextMenu.actions()
+            self.assertIn('stageAgentRework', [action.objectName() for action in actions])
+            next(action for action in actions if action.objectName() == 'stageAgentTask').trigger()
         with patch.object(self.w.fileListContextMenu,'exec_',side_effect=choose):
             self.w.showFileListContextMenu(last)
         self.assertEqual(3,self.call('task_status')['staged_count'])
@@ -316,31 +546,38 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(b'<keep/>',old.read_bytes())
         self.assertEqual(original,path.read_bytes())
 
-    def test_timing_survives_stop_resume_and_ignores_skipped_or_duplicate_images(self):
+    def test_timing_counts_submitted_boxes_across_stop_and_resume(self):
         now = [100.0]
         self.s.task_clock = AgentTaskClock(now=lambda: now[0])
         (self.labels/'0.txt').write_bytes(b'')
         self.w.show()
-        first = self.start(images=['0.png', '2.png', '3.png'])
+        first = self.start(images=['0.png', '2.png', '3.png', '1.png'])
         self.assertEqual('2.png', first['image'])
         self.assertIsNone(self.s.task_clock.average)
         self.assertIn('—', self.s.monitor.timing.text())
 
         self.s.monitor.collapseAnimated()
         self.assertTrue(self.s.timing_timer.isActive())
-        now[0] += 12.5
+        now[0] += 12.6
         self.s.show_monitor()
         self.assertIn('00:00:12', self.s.monitor.timing.text())
-        next_image = self.submit(first, 'annotated', boxes=[self.box])
+        self.preview(first, 1, self.box)
+        self.assertIsNone(self.s.task_clock.average)
+        boxes = [self.box, dict(self.box, cx=25)]
+        next_image = self.submit(first, 'annotated', boxes=boxes)
         self.assertEqual('3.png', next_image['image'])
-        self.assertIn('00:00:12.5', self.s.monitor.timing.text())
-        now[0] += 4.5
-        self.assertEqual(next_image, self.submit(first, 'annotated', boxes=[self.box]))
-        self.assertEqual(12.5, self.s.task_clock.average)
+        self.assertIn(self.s.tr_ui('Average per box: {time}').format(time='00:00:06.3'),
+                      self.s.monitor.timing.text())
+        now[0] += 4.4
+        self.assertEqual(next_image, self.submit(first, 'annotated', boxes=boxes))
+        self.assertAlmostEqual(6.3, self.s.task_clock.average)
 
         self.s.stop()
         self.assertFalse(self.s.timing_timer.isActive())
-        self.assertEqual((17.0, 12.5, 1), self.s.task_clock.snapshot())
+        elapsed, submitted, count, offset = self.s.task_clock.snapshot()
+        self.assertAlmostEqual(17.0, elapsed)
+        self.assertAlmostEqual(12.6, submitted)
+        self.assertEqual((2, 0.0), (count, offset))
         now[0] += 1000
         self.s.task_clock = AgentTaskClock(now=lambda: now[0])
         self.s.queue = AgentQueue(self.db, self.s.context())
@@ -348,19 +585,52 @@ class AgentTests(unittest.TestCase):
         self.assertEqual('3.png', resumed['image'])
         self.assertEqual(17.0, self.s.task_clock.elapsed)
         now[0] += 3
-        result = self.submit(resumed, 'review', reason='uncertain')
+        review = self.submit(resumed, 'empty')
+        self.assertEqual('1.png', review['image'])
+        self.assertEqual(10.0, self.s.task_clock.average)
+        now[0] += 4
+        result = self.submit(review, 'review', reason='uncertain')
         self.assertTrue(result['complete'])
         self.assertEqual(1, result['skipped'])
         self.assertFalse(self.s.timing_timer.isActive())
-        self.assertEqual((20.0, 20.0, 2), self.s.queue.load_timing(first['task_id']))
+        self.assertEqual((24.0, 24.0, 2, 0.0), self.s.queue.load_timing(first['task_id']))
         now[0] += 10
         self.s.refresh_timing()
-        self.assertIn('00:00:20', self.s.monitor.timing.text())
-        self.assertIn('00:00:10.0', self.s.monitor.timing.text())
+        self.assertIn('00:00:24', self.s.monitor.timing.text())
+        self.assertIn('00:00:12.0', self.s.monitor.timing.text())
 
         self.start(images=['1.png'])
-        self.assertEqual((0.0, 0.0, 0), self.s.task_clock.snapshot())
+        self.assertEqual(AgentTaskClock.EMPTY_TIMING, self.s.task_clock.snapshot())
         self.assertIn('—', self.s.monitor.timing.text())
+
+    def test_legacy_time_is_kept_without_treating_completed_images_as_boxes(self):
+        now = [100.0]
+        self.s.task_clock = AgentTaskClock(now=lambda: now[0])
+        entries = self.s.entries([str(self.images / name) for name in ('0.png', '1.png')])
+        job = self.s.queue.create(entries, 'Continue using the existing rules.', ['pipe_row'])
+        with self.s.queue.db:
+            self.s.queue.db.execute('INSERT INTO task_timing VALUES(?,?,?,?)',
+                                    (job, 45.0, 40.0, 3))
+        first = self.call('start_task', resume_task_id=job)
+        self.assertEqual(45.0, self.s.task_clock.elapsed)
+        self.assertIsNone(self.s.task_clock.average)
+        now[0] += 8
+        self.submit(first, 'annotated', boxes=[self.box, dict(self.box, cx=25)])
+        self.assertEqual(4.0, self.s.task_clock.average)
+        self.s.stop()
+
+        now[0] += 300
+        self.s.task_clock = AgentTaskClock(now=lambda: now[0])
+        self.s.queue = AgentQueue(self.db, self.s.context())
+        second = self.call('start_task', resume_task_id=job)
+        self.assertEqual('1.png', second['image'])
+        self.assertEqual(53.0, self.s.task_clock.elapsed)
+        now[0] += 7
+        boxes = [dict(self.box, cx=x) for x in (20, 50, 80)]
+        result = self.submit(second, 'annotated', boxes=boxes)
+        self.assertTrue(result['complete'])
+        self.assertEqual(3.0, self.s.task_clock.average)
+        self.assertEqual((60.0, 15.0, 5, 45.0), self.s.queue.load_timing(job))
 
     def test_stop_resume_stale_rejections_and_existing_file_race(self):
         a=self.start(count=2)
@@ -470,7 +740,8 @@ class AgentTests(unittest.TestCase):
                 try:
                     rpc('initialize',{'protocolVersion':'2025-11-25'})
                     proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-                    self.assertEqual({'start_task','task_status','submit_and_next','preview_box','list_images','inspect_image'},
+                    self.assertEqual({'start_task','task_status','submit_and_next','preview_box',
+                                      'list_images','inspect_image','request_rework','start_rework'},
                                      {t['name'] for t in rpc('tools/list',{})['tools']})
                     page=json.loads(tool('list_images',limit=2,unlabeled_only=True)[0]['text'])
                     names=[item['image'] for item in page['images']]

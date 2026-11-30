@@ -14,6 +14,7 @@ from PyQt5.QtNetwork import QLocalServer
 from PyQt5.QtWidgets import QAction, QApplication, QLabel, QMessageBox, QPushButton
 
 from .agent_mcp import TOOLS, endpoint
+from .agent_review import ReviewDocument
 from .agent_tasks import (AgentQueue, AgentTaskClock, box_geometry, canonical, exists_label, inside,
                           project_image_name, stamp)
 from .agent_window import AgentTaskWindow
@@ -37,8 +38,10 @@ class AgentSession(QObject):
         self.lock=None
         self.rows={}
         self.staged={}
+        self.staged_rework={}
         self.claimed=set()
         self.rendered_seq=0
+        self.displayed_job=None
         self.window_state='Waiting for a task'
         self.window_progress=''
         self.action=QAction('Agent access (MCP)',window)
@@ -53,6 +56,9 @@ class AgentSession(QObject):
         self.monitor_action.triggered.connect(self.show_monitor)
         window.menus.settings.addAction(self.monitor_action)
         self.monitor=AgentTaskWindow(window,self.stop_task)
+        self.monitor.reviewRequested.connect(self.review_frame)
+        self.monitor.reviewClosed.connect(lambda: self.sync_reservations(relocate=False))
+        self.monitor.review.saved.connect(self.review_saved)
         self.monitor.setAttribute(Qt.WA_ShowWithoutActivating,True)
         self.task_clock = AgentTaskClock()
         self.timing_timer = QTimer(self, interval=1000, timerType=Qt.CoarseTimer)
@@ -176,6 +182,7 @@ class AgentSession(QObject):
         self.monitor.collapse.setText(self.tr_ui('Collapse'))
         self.monitor.stop.setText(self.tr_ui('Stop Agent Task'))
         self.monitor.stop.setEnabled(bool(self.active or self.staged))
+        self.monitor.review.translate(self.tr_ui)
         self.monitor.title.setText(self.tr_ui(self.window_state)+(' · '+progress if progress else ''))
         self.monitor_button.setText(title+(' · '+progress if progress else ''))
         self.refresh_timing()
@@ -193,11 +200,14 @@ class AgentSession(QObject):
 
     @property
     def has_reservations(self):
-        return bool(self.staged or self.active)
+        return bool(self.staged or self.active or self.monitor.review.doc)
 
     def sync_reservations(self, relocate=True):
         model=self.w.fileModel
         paths=self.claimed | set(self.staged)
+        review=self.monitor.review.doc
+        if review is not None:
+            paths.add(review.path)
         model.setAgentLockedPaths(paths,self.tr_ui('Reserved for agent task'))
         if not relocate or not model.isAgentLockedPath(self.w.filePath):
             return
@@ -222,32 +232,89 @@ class AgentSession(QObject):
         if self.active and self.queue:
             self.update_task_rows(None)
         self.pause_timing()
-        had_work=self.has_reservations
+        had_work=bool(self.active or self.staged)
         self.active=self.issued=None
         self.claimed.clear()
         self.staged.clear()
+        self.staged_rework.clear()
         self.monitor.preview.setImage()
         self.sync_reservations(relocate=False)
         if had_work:
             self.update_monitor('Task stopped; images released')
             self.progress.setText('MCP ✓')
 
-    def stage_selection(self, paths):
+    def review_frame(self, seq):
+        q = self.queue
+        if q is None or self.displayed_job is None:
+            return
+        frame = next(iter(q.frames(self.displayed_job, seq, seq + 1)), None)
+        if frame is None or frame['state'] not in self.monitor.REVIEWABLE_STATES:
+            return
+        path = frame['image']
+        editor = self.monitor.review
+        if editor.doc is not None and editor.doc.path == path:
+            return
         try:
+            target = q.target(frame)
+            if (self.row_for(path) < 0 or
+                    canonical(self.w.annotationBasePathForImage(path)) != canonical(frame['base'])):
+                raise ValueError('The image or label folder is no longer part of this project.')
+            if (self.w.filePath and
+                    (canonical(self.w.filePath) == canonical(path) or
+                     canonical(self.w.annotationBasePathForImage(self.w.filePath)) ==
+                     canonical(frame['base']))):
+                raise ValueError(self.tr_ui('This image is open in the main window. Switch that image first.'))
+            doc = ReviewDocument(frame, q.ctx, target)
+        except Exception as error:
+            self.monitor.review_hint.setText(
+                self.tr_ui('Could not open review: {error}').format(error=error))
+            self.monitor.review_hint.show()
+            return
+        if not editor.can_leave():
+            return
+        classes = [name for name in self.w.labelSelectionOrder() if name in doc.classes]
+        self.monitor.showReview(seq, doc, classes, self.w.labelShortcutMappings)
+        self.sync_reservations(relocate=False)
+
+    def review_saved(self, path, count):
+        row = self.row_for(path)
+        if row >= 0:
+            self.w.fileModel.updateAnnotationCount(row, path, count)
+            self.w.updateLabelStatistics()
+
+    def stage_selection(self, paths, rework=False):
+        try:
+            if self.monitor.review.doc is not None:
+                raise ValueError(self.tr_ui('Return to live preview before starting another task.'))
             if self.w.autoAnnotationThread is not None or self.active:
                 raise ValueError(self.tr_ui('Finish the running task before adding another batch.'))
             if not self.queue:
                 self.toggle(True)
             if not self.queue:
                 return
+            if self.staged and bool(self.staged_rework) != rework:
+                raise ValueError(self.tr_ui('Cannot mix normal tasks and rework in the staged list.'))
             entries=self.entries(paths)
-            available=[(path,base) for path,base in entries if not exists_label(base)]
+            guards={}
+            if rework:
+                for path, base in entries:
+                    guard = self.queue.manual_rework_guard(path, base)
+                    if guard is not None:
+                        guards[path] = guard
+                available = [(path,base) for path,base in entries if path in guards]
+                if not available:
+                    raise ValueError(self.tr_ui('No unambiguous existing labels in the project format.'))
+            else:
+                available=[(path,base) for path,base in entries if not exists_label(base)]
             self.check_reservation(path for path,_ in available)
             self.staged.update(available)
+            self.staged_rework.update(guards)
             self.task_clock.reset()
+            self.displayed_job=None
             self.monitor.setFiles(self.relative(path) for path in self.staged)
             self.sync_reservations()
-            self.update_monitor('Waiting for the agent',str(len(self.staged)))
+            self.update_monitor('Rework images staged' if rework else 'Waiting for the agent',
+                                str(len(self.staged)))
             self.show_monitor()
             if not available:
                 self.w.status(self.tr_ui('No unlabeled images to add.'))
@@ -386,6 +453,8 @@ class AgentSession(QObject):
     def initiate(self,args):
         q=self.queue
         resume=args.get('resume_task_id')
+        if self.monitor.review.doc is not None and (not resume or resume != self.displayed_job):
+            raise ValueError(self.tr_ui('Return to live preview before starting another task.'))
         if 'resume_task_id' in args:
             if not resume or len(args)!=1:
                 raise ValueError('Resume with resume_task_id alone')
@@ -401,7 +470,8 @@ class AgentSession(QObject):
                         canonical(self.w.annotationBasePathForImage(r['image']))!=canonical(r['base'])):
                     raise ValueError('Label destination changed; restore the original project before resuming')
             claimed=set(self.claimed) if self.active else {
-                r['image'] for r in frames if r['state'] in ('pending','writing') and not exists_label(r['base'])}
+                r['image'] for r in frames
+                if r['state'] in ('pending','writing') and q.label_writable(r)}
             self.check_reservation(claimed)
             self.active=resume
         else:
@@ -413,6 +483,8 @@ class AgentSession(QObject):
             staged=args.get('use_staged') is True
             if self.staged and not staged:
                 raise ValueError('Start or clear the staged selection first (use_staged:true)')
+            if staged and self.staged_rework:
+                return self.request_rework(args)
             if staged:
                 paths=list(self.staged)
             elif 'images' in modes:
@@ -436,18 +508,84 @@ class AgentSession(QObject):
             self.active=q.create(entries,args.get('instructions'),args.get('classes',q.ctx['classes']))
             frames=list(q.frames(self.active))
             self.staged.clear()
-        self.task_clock.start(self.active, q.load_timing(self.active))
+        return self.begin_active_task(frames, claimed, show=not resume)
+
+    def begin_active_task(self, frames, claimed, show):
+        self.task_clock.start(self.active, self.queue.load_timing(self.active))
         if not self.timing_timer.isActive():
             self.timing_timer.start()
         self.claimed=claimed
         self.issued=None
         self.rendered_seq=0
-        self.monitor.setFiles(self.relative(r['image']) for r in frames)
+        if self.displayed_job != self.active:
+            self.monitor.setFiles(self.relative(r['image']) for r in frames)
+            self.displayed_job=self.active
         self.sync_reservations()
         self.update_monitor('Agent annotation in progress')
-        if not resume and not self.monitor.isVisible():
+        if show and not self.monitor.isVisible():
             self.monitor.motionAnchor=self.monitor_button
             self.monitor.present()
+        return self.deliver()
+
+    def request_rework(self, args):
+        if self.monitor.review.doc is not None:
+            raise ValueError(self.tr_ui('Return to live preview before starting another task.'))
+        q = self.queue
+        source = args.get('task_id')
+        manual = args.get('use_staged') is True
+        if manual == bool(source):
+            raise ValueError('Specify task_id or use_staged:true, not both.')
+        if manual:
+            if (self.active or not self.staged_rework or
+                    any(key in args for key in ('scope','images'))):
+                raise ValueError('Use only the images the human added to the rework list.')
+            frames = [dict(image=path, base=self.staged[path]) for path in self.staged_rework]
+            guards = list(self.staged_rework.values())
+        else:
+            if self.staged or (self.active and source != self.active):
+                raise ValueError('Finish or stop the other task and clear staged images first.')
+            frames, guards = self.rework_source_frames(q, source, args)
+        classes = args.get('classes', q.ctx['classes'])
+        entries = self.entries([r['image'] for r in frames])
+        if any(canonical(base) != canonical(r['base']) for (_, base), r in zip(entries, frames)):
+            raise ValueError('Label destination changed; restore the original project first.')
+        claimed = {path for (path, base), guard in zip(entries, guards)
+                   if guard is not None or not exists_label(base)}
+        self.check_reservation(claimed)
+        replacement = q.create(entries, args['instructions'], classes,
+                               source_job=source, guards=guards)
+        self.stop_task()
+        self.active = replacement
+        return self.begin_active_task(list(q.frames(replacement)), claimed, show=True)
+
+    def rework_source_frames(self, q, source, args):
+        q.job(source)
+        scope = args.get('scope', 'completed')
+        if scope not in ('completed','all') or ('scope' in args and 'images' in args):
+            raise ValueError('Specify scope=completed, scope=all, or exact images.')
+        completed = ('annotated', 'empty', 'review')
+        names = args.get('images')
+        if names is not None:
+            if (not 1 <= len(names) <= 10000 or
+                    any(type(name) is not str for name in names) or
+                    len(set(names)) != len(names)):
+                raise ValueError('Supply 1..10000 distinct exact paths from the original task.')
+            rows = {self.relative(r['image']): r for r in q.frames(source) if r['state'] != 'skipped'}
+            if any(name not in rows for name in names):
+                raise ValueError('Every requested image must belong to the task and not have been skipped.')
+            frames = [rows[name] for name in names]
+        else:
+            frames = [r for r in q.frames(source) if
+                      r['state'] != 'skipped' and (scope == 'all' or r['state'] in completed)]
+        guards = [(r['expected'] or '', r['stamp'] or '') if r['state'] in ('annotated','empty')
+                  else None for r in frames]
+        return frames, guards
+
+    def start_rework(self, args):
+        # Compatibility for clients that still call the old second tool.
+        job = args['rework_id']
+        if not job or job != self.active or 'rework_id' not in self.queue.summary(job, details=False):
+            raise ValueError('Rework is not active. Check task_status; a stopped task must not restart automatically.')
         return self.deliver()
 
     def dispatch(self,name,args):
@@ -461,7 +599,8 @@ class AgentSession(QObject):
             job=args.get('task_id') or self.active or q.latest()
             info=q.summary(job) if job else {}
             info.update(classes=q.ctx['classes'],format=q.ctx['format'],active=bool(job and job==self.active),
-                        staged_count=len(self.staged))
+                        staged_count=len(self.staged),
+                        staged_mode='rework' if self.staged_rework else 'annotation' if self.staged else None)
             return self.content(info)
         if name=='list_images':
             return self.list_images(args)
@@ -470,6 +609,10 @@ class AgentSession(QObject):
             image,encoded,(w,h),_=self.read_image(path)
             return self.content(dict(image=self.relative(path),width=w,height=h,
                                      preview_width=image.width(),preview_height=image.height()),encoded)
+        if name=='request_rework':
+            return self.request_rework(args)
+        if name=='start_rework':
+            return self.start_rework(args)
         if name=='start_task':
             return self.initiate(args)
         job=args['task_id']
@@ -498,7 +641,7 @@ class AgentSession(QObject):
             if not 1 <= slot <= 2000:
                 raise ValueError('box_id must be 1..2000')
             if (r['state'] != 'pending' or stamp(inside(r['image'],q.ctx['images'])) != r['stamp']
-                    or exists_label(r['base'])):
+                    or not q.label_writable(r)):
                 raise ValueError('Image or label changed; resume the task')
             label, points, _ = box_geometry(args['box'], r['w'], r['h'], q.ctx['classes'],
                                             json.loads(q.job(job)['allowed']), q.ctx['format'])
@@ -506,7 +649,7 @@ class AgentSession(QObject):
             return self.content(dict(box_id=slot, preview_count=count, saved=False))
         boxes=args.get('boxes',[])
         if q.submit(job,token,args['outcome'],boxes,args.get('reason','')):
-            self.task_clock.record_submission()
+            self.task_clock.record_submission(len(boxes))
             self.checkpoint_timing()
         self.monitor.preview.clearBoxes()
         self.issued=None
@@ -543,8 +686,9 @@ class AgentSession(QObject):
             blocks.append(dict(type='image',mimeType='image/jpeg',data=image))
         return blocks
 
-    def update_task_rows(self, active_seq):
-        end=active_seq if active_seq is not None else 2147483647
+    def update_task_rows(self, active_seq, end=None):
+        if end is None:
+            end=active_seq if active_seq is not None else 2147483647
         rows=list(self.queue.frames(self.active,self.rendered_seq,end))
         self.monitor.updateRows(rows,active_seq,self.tr_ui)
         self.rendered_seq=end
@@ -573,10 +717,12 @@ class AgentSession(QObject):
         summary=q.summary(job,details=False)
         progress='%d/%d' % (summary['total']-summary['remaining'],summary['total'])
         self.progress.setText('MCP: '+progress)
-        self.update_monitor('Agent annotation in progress',progress)
+        reworking='rework_id' in summary
+        self.update_monitor('Agent rework in progress' if reworking else 'Agent annotation in progress',progress)
         if r is None:
             self.pause_timing()
             if summary['remaining']:
+                self.update_task_rows(None, q.head(job)['seq'])
                 summary['continuation_required']=True
             else:
                 summary['complete']=True
@@ -605,10 +751,12 @@ class AgentSession(QObject):
                 raise
             q.finish(r,'review','unreadable image')
             self.mark_review(row)
+            self.update_task_rows(None, r['seq']+1)
             self.pause_timing()
             self.refresh_timing()
             return self.content(dict(task_id=job,continuation_required=True))
         same_image=(self.issued and self.issued[:2]==(job,r['token']) and self.issued[3]==signature)
+        previous=q.previous_annotations(r,width,height)
         revision=self.issued[2] if same_image else uuid.uuid4().hex
         if not same_image:
             self.monitor.preview.setImage(image,(width,height))
@@ -620,7 +768,11 @@ class AgentSession(QObject):
                   image=self.relative(path),width=width,height=height,
                   preview_width=image.width(),preview_height=image.height(),
                   coordinates='original oriented pixels, x right, y down, clockwise degrees',
-                  live_preview='Call preview_box for each detected target immediately, then submit_and_next with all final boxes.',
+                  live_preview='Only if the user enables live previews, call preview_box for each target. '
+                               'Always submit_and_next with all final boxes.',
                   format=q.ctx['format'],classes=q.ctx['classes'],allowed=json.loads(task['allowed']),
                   instructions=task['rules'],remaining=summary['remaining'])
+        info.update(previous)
+        if reworking:
+            info.update(rework_id=summary['rework_id'],source_task_id=summary['source_task_id'])
         return self.content(info,encoded)

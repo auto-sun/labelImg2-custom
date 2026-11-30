@@ -180,7 +180,7 @@ class PascalVocWriter:
 
 class PascalVocReader:
 
-    def __init__(self, filepath):
+    def __init__(self, filepath, strict=False):
         # shapes type:
         # [labbel, [(x1,y1), (x2,y2), (x3,y3), (x4,y4)], color, color, difficult]
         self.shapes = []
@@ -192,8 +192,9 @@ class PascalVocReader:
         self.verified = False
         try:
             self.parseXML()
-        except:
-            pass
+        except Exception:
+            if strict:
+                raise
 
     def getShapes(self):
         return self.shapes
@@ -205,10 +206,10 @@ class PascalVocReader:
         return self.filename
 
     def addShape(self, label, bndbox, difficult, extra=None):
-        xmin = int(eval(bndbox.find('xmin').text))
-        ymin = int(eval(bndbox.find('ymin').text))
-        xmax = int(eval(bndbox.find('xmax').text))
-        ymax = int(eval(bndbox.find('ymax').text))
+        xmin = int(float(bndbox.findtext('xmin')))
+        ymin = int(float(bndbox.findtext('ymin')))
+        xmax = int(float(bndbox.findtext('xmax')))
+        ymax = int(float(bndbox.findtext('ymax')))
         points = [(xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax)]
         if extra is not None:
             self.shapes.append((label, points, None, None, difficult, extra))
@@ -260,9 +261,9 @@ class PascalVocReader:
         widthtag = sizetag.find('width')
         heighttag = sizetag.find('height')
         depthtag = sizetag.find('depth')
-        self.width = eval(widthtag.text)
-        self.height = eval(heighttag.text)
-        self.depth = eval(depthtag.text)
+        self.width = int(float(widthtag.text))
+        self.height = int(float(heighttag.text))
+        self.depth = int(float(depthtag.text))
 
         for object_iter in xmltree.findall('object'):
             bndbox = object_iter.find("bndbox")

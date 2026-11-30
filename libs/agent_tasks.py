@@ -9,8 +9,8 @@ import uuid
 from collections import Counter
 from time import monotonic
 
-from .pascal_voc_io import PascalVocWriter
-from .yolo_obb_io import save_yolo_annotations
+from .pascal_voc_io import PascalVocReader, PascalVocWriter
+from .yolo_obb_io import YoloReader, save_yolo_annotations
 
 
 def canonical(path):
@@ -111,7 +111,9 @@ def write_boxes(path, image, width, height, classes, allowed, fmt, boxes):
 
 
 class AgentTaskClock:
-    """Count active time and snapshot throughput only after successful submissions."""
+    """Count active time and measure throughput per successfully submitted box."""
+
+    EMPTY_TIMING = (0.0, 0.0, 0, 0.0)
 
     def __init__(self, now=monotonic):
         self._now = now
@@ -121,7 +123,8 @@ class AgentTaskClock:
         self.job = None
         self._started = None
         self._elapsed = self._submitted_elapsed = 0.0
-        self._submitted_images = 0
+        self._submitted_boxes = 0
+        self._box_timing_offset = 0.0
 
     @property
     def running(self):
@@ -133,32 +136,35 @@ class AgentTaskClock:
 
     @property
     def average(self):
-        return (self._submitted_elapsed / self._submitted_images
-                if self._submitted_images else None)
+        return (self._submitted_elapsed / self._submitted_boxes
+                if self._submitted_boxes else None)
 
-    def start(self, job, saved=(0.0, 0.0, 0)):
+    def start(self, job, saved=EMPTY_TIMING):
         if self.job != job:
             self.job = job
-            self._elapsed, self._submitted_elapsed, self._submitted_images = saved
+            (self._elapsed, self._submitted_elapsed,
+             self._submitted_boxes, self._box_timing_offset) = saved
             self._started = None
         if not self.running:
             self._started = self._now()
 
-    def record_submission(self):
-        self._submitted_elapsed = self.elapsed
-        self._submitted_images += 1
+    def record_submission(self, box_count):
+        self._submitted_elapsed = self.elapsed - self._box_timing_offset
+        self._submitted_boxes += box_count
 
     def pause(self):
         self._elapsed = self.elapsed
         self._started = None
 
     def snapshot(self):
-        return self.elapsed, self._submitted_elapsed, self._submitted_images
+        return (self.elapsed, self._submitted_elapsed,
+                self._submitted_boxes, self._box_timing_offset)
 
 
 class AgentQueue:
     def __init__(self, db_path, context):
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        self.backup_root = os.path.abspath(os.path.join(os.path.dirname(db_path), 'rework-backups'))
         self.db = sqlite3.connect(db_path)
         self.db.row_factory = sqlite3.Row
         self.ctx = context
@@ -171,27 +177,44 @@ class AgentQueue:
           CREATE INDEX IF NOT EXISTS pending_agent_frames ON frame(job,seq) WHERE state IN ('pending','writing');
           CREATE TABLE IF NOT EXISTS task_timing(job TEXT PRIMARY KEY, elapsed REAL NOT NULL,
             submitted_elapsed REAL NOT NULL, submitted_images INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS task_box_timing(job TEXT PRIMARY KEY, elapsed REAL NOT NULL,
+            submitted_elapsed REAL NOT NULL, submitted_boxes INTEGER NOT NULL,
+            box_timing_offset REAL NOT NULL);
+          CREATE TABLE IF NOT EXISTS rework_job(job TEXT PRIMARY KEY, source_job TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS rework_frame(job TEXT NOT NULL, seq INTEGER NOT NULL,
+            digest TEXT NOT NULL, image_stamp TEXT NOT NULL, PRIMARY KEY(job,seq));
         """)
 
     def load_timing(self, job):
         row = self.db.execute(
-            'SELECT elapsed, submitted_elapsed, submitted_images FROM task_timing WHERE job=?',
+            """SELECT elapsed, submitted_elapsed, submitted_boxes, box_timing_offset
+               FROM task_box_timing WHERE job=?""",
             (job,)).fetchone()
-        return tuple(row) if row is not None else (0.0, 0.0, 0)
+        if row is not None:
+            return tuple(row)
+        legacy = self.db.execute('SELECT elapsed FROM task_timing WHERE job=?', (job,)).fetchone()
+        # Old checkpoints only know the number of images, not how many
+        # boxes were submitted. Keep total time, not a guessed per-box rate.
+        elapsed = legacy['elapsed'] if legacy is not None else 0.0
+        return elapsed, 0.0, 0, elapsed
 
     def save_timing(self, job, values):
         with self.db:
-            self.db.execute("""INSERT INTO task_timing VALUES(?,?,?,?)
+            self.db.execute("""INSERT INTO task_box_timing VALUES(?,?,?,?,?)
                 ON CONFLICT(job) DO UPDATE SET elapsed=excluded.elapsed,
                   submitted_elapsed=excluded.submitted_elapsed,
-                  submitted_images=excluded.submitted_images""", (job, *values))
+                  submitted_boxes=excluded.submitted_boxes,
+                  box_timing_offset=excluded.box_timing_offset""", (job, *values))
 
-    def create(self, entries, rules, allowed):
+    def validate_task(self, entries, rules, allowed):
         if not entries or not isinstance(rules,str) or not rules.strip() or len(rules)>12000:
             raise ValueError('Supply task instructions and a nonempty range')
         classes = self.ctx['classes']
         if not isinstance(allowed,list) or not allowed or any(c not in classes for c in allowed):
             raise ValueError('Allowed classes must exactly match project classes')
+
+    def create(self, entries, rules, allowed, source_job=None, guards=None):
+        self.validate_task(entries, rules, allowed)
         job = uuid.uuid4().hex
         with self.db:
             self.db.execute('INSERT INTO job VALUES(?,?,?,?)',
@@ -199,6 +222,11 @@ class AgentQueue:
             self.db.executemany('INSERT INTO frame(job,seq,image,base,token) VALUES(?,?,?,?,?)',
                                 ((job,i,inside(img,self.ctx['images']),inside(base,self.ctx['labels']),
                                   uuid.uuid4().hex) for i,(img,base) in enumerate(entries)))
+            if guards is not None:
+                self.db.execute('INSERT INTO rework_job VALUES(?,?)', (job, source_job or ''))
+                self.db.executemany('INSERT INTO rework_frame VALUES(?,?,?,?)',
+                                    ((job, i, *guard) for i, guard in enumerate(guards)
+                                     if guard is not None))
         return job
 
     def job(self, job):
@@ -230,6 +258,85 @@ class AgentQueue:
         base = inside(r['base'],self.ctx['labels'])
         return inside(base + ('.xml' if self.ctx['format']=='xml' else '.txt'), self.ctx['labels'])
 
+    def rework_guard(self, r):
+        return self.db.execute('SELECT digest,image_stamp FROM rework_frame WHERE job=? AND seq=?',
+                               (r['job'], r['seq'])).fetchone()
+
+    def manual_rework_guard(self, image, base):
+        """Snapshot the exact existing label explicitly staged by a human."""
+        target = self.target(dict(base=base))
+        alternate = base + ('.txt' if self.ctx['format'] == 'xml' else '.xml')
+        if not os.path.isfile(target) or os.path.islink(target) or os.path.lexists(alternate):
+            return None
+        return digest(target), stamp(inside(image, self.ctx['images']))
+
+    def label_writable(self, r, guard=None):
+        if guard is None:
+            guard = self.rework_guard(r)
+        if guard is None:
+            return not exists_label(r['base'])
+        try:
+            target = self.target(r)
+            alternate = r['base'] + ('.txt' if self.ctx['format'] == 'xml' else '.xml')
+            return (bool(guard['digest'] and guard['image_stamp']) and
+                    not os.path.islink(target) and not os.path.lexists(alternate) and
+                    stamp(inside(r['image'], self.ctx['images'])) == guard['image_stamp'] and
+                    digest(target) == guard['digest'])
+        except (ValueError, OSError):
+            return False
+
+    def previous_annotations(self, r, width, height):
+        guard = self.rework_guard(r)
+        if not guard:
+            return {}
+        if not self.label_writable(r, guard):
+            raise ValueError('The previous label changed before it could be offered for rework.')
+        target = self.target(r)
+        try:
+            if self.ctx['format'] == 'xml':
+                reader = PascalVocReader(target, strict=True)
+            else:
+                reader = YoloReader(target, width, height, self.ctx['classes'])
+            labels = {name: i for i, name in enumerate(self.ctx['classes'])}
+            previous = [dict(label=label, class_id=labels.get(label), corners=points)
+                        for label, points, *_ in reader.getShapes()]
+            if len(previous) > 2000 or any(not math.isfinite(value)
+                    for box in previous for point in box['corners'] for value in point):
+                raise ValueError('Previous annotations exceed the supported limits.')
+        except Exception:
+            return dict(previous_annotations_unavailable=True)
+        if not self.label_writable(r, guard):
+            raise ValueError('The previous label changed while it was being read.')
+        return dict(previous_annotations=previous)
+
+    def backup_label(self, r, target, old_digest):
+        root = inside(os.path.join(self.backup_root, r['job']), self.backup_root)
+        relative = project_image_name(target, self.ctx['labels'])
+        backup = inside(os.path.join(root, *relative.split('/')) + '.bak', root)
+        if os.path.lexists(backup):
+            if os.path.islink(backup) or digest(backup) != old_digest:
+                raise ValueError('Rework backup differs from the original; no label was replaced.')
+            return
+        with open(target, 'rb') as stream:
+            original = stream.read()
+        if hashlib.sha256(original).hexdigest() != old_digest:
+            raise ValueError('Original agent label changed before backup.')
+        folder = os.path.dirname(backup)
+        os.makedirs(folder, exist_ok=True)
+        fd, temp = tempfile.mkstemp(dir=folder, prefix='.labelimg-backup-')
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(original)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if os.name == 'nt':
+                os.rename(temp, backup)
+            else:
+                os.link(temp, backup)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+
     def next(self, job):
         self.job(job)
         # One bounded pass; the client can continue polling large already-labelled ranges.
@@ -237,16 +344,17 @@ class AgentQueue:
             r = self.head(job)
             if r is None:
                 return None
-            path = self.target(r)
+            guard = self.rework_guard(r)
             if r['state']=='writing':
+                path = self.target(r)
                 if os.path.isfile(path) and digest(path)==r['expected']:
                     self.finish(r,r['outcome'])
                     continue
-                if not exists_label(r['base']):
+                if self.label_writable(r, guard):
                     self.finish(r,'pending')
                     continue
-            if exists_label(r['base']):
-                self.finish(r,'skipped','existing label')
+            if not self.label_writable(r, guard):
+                self.finish(r,'skipped','protected agent label changed' if guard else 'existing label')
             elif not os.path.isfile(inside(r['image'],self.ctx['images'])):
                 self.finish(r,'review','missing image')
             else:
@@ -274,8 +382,9 @@ class AgentQueue:
         if self.head(job)['token']!=token or not r['stamp'] or stamp(inside(r['image'],self.ctx['images']))!=r['stamp']:
             raise ValueError('Stale or unissued image; explicitly resume the task')
         target = self.target(r)
-        if exists_label(r['base']):
-            raise ValueError('A label already exists. Resume to skip it; never overwrite.')
+        guard = self.rework_guard(r)
+        if not self.label_writable(r, guard):
+            raise ValueError('A label already exists or changed. Resume to skip it; never overwrite.')
         if outcome=='review':
             self.finish(r,'review',reason)
             return True
@@ -288,12 +397,16 @@ class AgentQueue:
                         self.ctx['format'],boxes)
             if stamp(r['image']) != r['stamp']:
                 raise ValueError('Image changed while validating boxes')
+            if guard:
+                self.backup_label(r, target, guard['digest'])
             with self.db:
                 self.db.execute("UPDATE frame SET state='writing',expected=?,outcome=? WHERE job=? AND token=?",
                                 (digest(tmp),outcome,job,token))
-            if exists_label(r['base']):
-                raise ValueError('Label appeared while saving')
-            if os.name=='nt':
+            if not self.label_writable(r, guard):
+                raise ValueError('Label appeared or changed while saving')
+            if guard:
+                os.replace(tmp, target)  # Explicit rework, with the original backed up.
+            elif os.name=='nt':
                 os.rename(tmp,target)  # Windows rename refuses an existing destination.
             else:
                 os.link(tmp,target)
@@ -311,6 +424,17 @@ class AgentQueue:
         review=([{'image':project_image_name(r[0],self.ctx['images']),'reason':r[1]}
                 for r in self.db.execute("SELECT image,reason FROM frame WHERE job=? AND state='review' ORDER BY seq",(job,))]
                 if details or not remaining else [])
-        return dict(task_id=job,total=sum(counts.values()),annotated=counts['annotated'],
+        info = dict(task_id=job,total=sum(counts.values()),annotated=counts['annotated'],
                     empty=counts['empty'],skipped=counts['skipped'],review=review,
                     review_count=counts['review'],remaining=remaining)
+        rework = self.db.execute('SELECT source_job FROM rework_job WHERE job=?', (job,)).fetchone()
+        if rework:
+            info['rework_id'] = job
+            info['source_task_id'] = rework['source_job'] or None
+            if details or not remaining:
+                info['protected_images'] = [
+                    project_image_name(row['image'], self.ctx['images'])
+                    for row in self.db.execute(
+                        """SELECT image FROM frame WHERE job=? AND state='skipped'
+                           AND reason='protected agent label changed' ORDER BY seq""", (job,))]
+        return info

@@ -882,6 +882,8 @@ class MainWindow(QMainWindow, WindowMixin):
         # Display cursor coordinates at the right of status bar
         self.labelCoordinates = QLabel('')
         self.statusBar().addPermanentWidget(self.labelCoordinates)
+        self.canvas.cursorPositionChanged.connect(
+            lambda x, y: self.labelCoordinates.setText('X: %d; Y: %d' % (x, y)))
 
         self.imageDim = QLabel('')
         self.statusBar().addPermanentWidget(self.imageDim)
@@ -1742,8 +1744,13 @@ class MainWindow(QMainWindow, WindowMixin):
         paths=[self.fileModel.data(idx,Qt.EditRole) for idx in indexes]
         agent=self.agentSession
         add_task=QAction(agent.tr_ui('Add %d image(s) to Agent Task') % len(paths),self)
+        add_task.setObjectName('stageAgentTask')
         add_task.triggered.connect(lambda:agent.stage_selection(paths))
         self.fileListContextMenu.addAction(add_task)
+        add_rework=QAction(agent.tr_ui('Stage %d image(s) for rework…') % len(paths),self)
+        add_rework.setObjectName('stageAgentRework')
+        add_rework.triggered.connect(lambda:agent.stage_selection(paths,rework=True))
+        self.fileListContextMenu.addAction(add_rework)
         self.actions.flagImage.setText(
             u'取消待确认标记' if self.fileModel.isFlagged(index)
             else u'标记该图（待确认）')
@@ -1773,7 +1780,7 @@ class MainWindow(QMainWindow, WindowMixin):
                 self.fileListContextMenu.removeAction(self.actions.deleteImage)
             self.fileListContextMenu.exec_(QCursor.pos())
         finally:
-            for item in [add_task]+batch_actions:
+            for item in [add_task,add_rework]+batch_actions:
                 self.fileListContextMenu.removeAction(item)
                 item.deleteLater()
             if not single:
@@ -3445,6 +3452,9 @@ class MainWindow(QMainWindow, WindowMixin):
             return
         if (not getattr(self, '_restartDiscardApproved', False) and
                 not self.mayContinue()):
+            event.ignore()
+            return
+        if not self.agentSession.monitor.closeReview():
             event.ignore()
             return
         self.updateController.stop()

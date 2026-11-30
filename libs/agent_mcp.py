@@ -41,7 +41,8 @@ TOOLS={
     'start_task':('Supply instructions and either images (exact relative paths from list_images), '
                   'use_staged:true (UI right-click selection), count, or all_remaining:true. '
                   'Only one running task; the human annotates other images in the main window. '
-                  'Use resume_task_id alone to resume. Existing labels are always skipped.',
+                  'Use resume_task_id alone to resume. Ordinary tasks skip existing labels; '
+                  'the separately staged rework list starts directly and offers the original boxes.',
                   obj(dict(instructions=STR,count={'type':'integer','minimum':1},all_remaining={'type':'boolean'},
                            images={'type':'array','items':STR,'minItems':1,'maxItems':10000},
                            use_staged={'type':'boolean'},classes={'type':'array','items':STR},resume_task_id=STR))),
@@ -53,6 +54,21 @@ TOOLS={
                            ['task_id','image_token','image_revision','outcome'])),
     'task_status':('Read project classes and saved progress, including review filenames. No writes or image navigation.',
                    obj(dict(task_id=STR))),
+    'request_rework':(
+        'Only when the user explicitly requests rework, start a retry with corrected rules. '
+        'With task_id, use scope=completed (default), scope=all for the entire original batch, '
+        'or exact images from that task. Use use_staged:true instead for the human-selected rework list. '
+        'Returns the first frame immediately. No labels change until you submit the rework. '
+        'Never instruct the user to delete original labels.',
+        obj(dict(task_id=STR,use_staged={'type':'boolean'},instructions=STR,
+                 scope={'enum':['completed','all'], 'type':'string'},
+                 images={'type':'array','items':STR,'minItems':1,'maxItems':10000},
+                 classes={'type':'array','items':STR}), ['instructions'])),
+    'start_rework':(
+        'Compatibility call to get the current frame of an already active rework task. '
+        'Starting rework is handled directly by request_rework or by claiming the staged rework list. '
+        'Not needed when an image has already been returned. Does not restart a stopped task.',
+        obj(dict(rework_id=STR), ['rework_id'])),
 }
 VERSIONS=('2025-11-25','2025-06-18','2025-03-26','2024-11-05')
 
@@ -107,7 +123,10 @@ def serve(instream=None,outstream=None,call=request_gui):
                             'For live annotation, call preview_box '
                             'immediately for each target as you identify it; do not wait until the image is done. '
                             'Then submit_and_next with the full final list (previews are not saved); loop until complete. '
-                            'If continuation_required, call start_task with resume_task_id. Never invent empty images.')
+                                         'Do not resume a task the user stopped without permission. '
+                                         'Use request_rework only when the user explicitly asks to redo saved labels. '
+                                         'Rework returns the first image directly; do not wait for another approval. '
+                                         'Never invent empty images.')
             elif method=='ping':
                 result={}
             elif method=='tools/list':

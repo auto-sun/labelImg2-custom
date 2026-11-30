@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "2.8.9"
+  #define AppVersion "2.8.12"
 #endif
 
 #define AppName "LabelImg2 Custom"

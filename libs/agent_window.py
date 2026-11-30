@@ -1,8 +1,10 @@
-"""Non-modal, read-only task monitor; never edits the manual annotation canvas."""
-from PyQt5.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer
+"""Non-modal task monitor and isolated editor for already processed frames."""
+from PyQt5.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QGuiApplication, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (QAbstractScrollArea, QHBoxLayout, QLabel, QListWidget,
-                             QPushButton, QSizePolicy, QSplitter, QVBoxLayout, QWidget)
+                             QPushButton, QSizePolicy, QSplitter, QStackedWidget,
+                             QVBoxLayout, QWidget)
+from .agent_review import AgentReviewEditor
 from .ui_geometry import (available_screen_geometry, reachable_window_title, recover_window_frame,
                           screen_work_areas, squashed_task_window)
 from .window_motion import MotionDialog
@@ -61,6 +63,9 @@ class AgentPreview(QWidget):
 
 class AgentTaskWindow(MotionDialog):
     _PREFERRED_SIZE = QSize(860, 530)
+    REVIEWABLE_STATES = frozenset(('annotated', 'empty', 'review'))
+    reviewRequested = pyqtSignal(int)
+    reviewClosed = pyqtSignal()
 
     def __init__(self, window, stop):
         super().__init__(window, Qt.Window)
@@ -84,21 +89,30 @@ class AgentTaskWindow(MotionDialog):
         self.timing.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.files = QListWidget()
         self.files.setUniformItemSizes(True)
-        self.files.setSelectionMode(QListWidget.NoSelection)
+        self.files.setSelectionMode(QListWidget.SingleSelection)
         self.files.setSizeAdjustPolicy(QAbstractScrollArea.AdjustIgnored)
         self.files.setTextElideMode(Qt.ElideMiddle)
         self.files.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.files.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self.files.setMinimumWidth(120)
+        self.files.itemClicked.connect(self.requestReview)
+        self.files.itemActivated.connect(self.requestReview)
         self.preview = AgentPreview()
+        self.review = AgentReviewEditor()
+        self.review.returnToLive.connect(self.closeReview)
+        self.views = QStackedWidget()
+        self.views.addWidget(self.preview)
+        self.views.addWidget(self.review)
         splitter = QSplitter()
         splitter.addWidget(self.files)
-        splitter.addWidget(self.preview)
+        splitter.addWidget(self.views)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([240, 620])
         self.collapse = QPushButton()
+        self.collapse.setAutoDefault(False)
         self.collapse.clicked.connect(self.collapseAnimated)
         self.stop = QPushButton()
+        self.stop.setAutoDefault(False)
         self.stop.clicked.connect(stop)
         controls = QHBoxLayout()
         controls.addStretch()
@@ -108,12 +122,49 @@ class AgentTaskWindow(MotionDialog):
         main.addWidget(self.title)
         main.addWidget(self.timing)
         main.addWidget(splitter, 1)
+        self.review_hint = QLabel()
+        self.review_hint.setTextFormat(Qt.PlainText)
+        self.review_hint.setWordWrap(True)
+        self.review_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.review_hint.hide()
+        main.addWidget(self.review_hint)
         main.addLayout(controls)
         self._paths = []
+        self._review_row = None
+        self._active_row = None
+
+    def requestReview(self, item):
+        if item.data(Qt.UserRole) in self.REVIEWABLE_STATES:
+            self.reviewRequested.emit(self.files.row(item))
+            # A save/discard prompt may have kept the earlier review open.
+            self.files.setCurrentRow(
+                self._review_row if self._review_row is not None else -1)
+
+    def showReview(self, row, doc, classes, shortcuts):
+        self.review_hint.hide()
+        self._review_row = row
+        self.views.setCurrentWidget(self.review)
+        self.review.set_document(doc, self._paths[row], classes, shortcuts)
+
+    def closeReview(self):
+        if self.review.doc is None:
+            return True
+        if not self.review.can_leave():
+            return False
+        self.views.setCurrentWidget(self.preview)
+        self.review.clear()
+        self.review_hint.hide()
+        self._review_row = None
+        self.files.setCurrentRow(-1)
+        if self._active_row is not None:
+            self.files.scrollToItem(self.files.item(self._active_row),
+                                    QListWidget.PositionAtCenter)
+        self.reviewClosed.emit()
+        return True
 
     def setTiming(self, elapsed, average, translate):
         total_text = translate('Total elapsed: {time}').format(time=format_duration(elapsed))
-        avg_text = translate('Average per image: {time}').format(
+        avg_text = translate('Average per box: {time}').format(
             time=format_duration(average, tenths=True) if average is not None else '—')
         text = total_text + '   ·   ' + avg_text
         if self.timing.text() != text:
@@ -244,6 +295,10 @@ class AgentTaskWindow(MotionDialog):
         self._paths = list(relative_paths)
         self.files.clear()
         self.files.addItems(self._paths)
+        for row in range(self.files.count()):
+            item = self.files.item(row)
+            item.setFlags(item.flags() & ~Qt.ItemIsSelectable)
+        self._active_row = None
         self.preview.setImage()
 
     def updateRows(self, frames, active_seq, translate):
@@ -258,9 +313,16 @@ class AgentTaskWindow(MotionDialog):
                 'review': 'Needs review', 'skipped': 'Skipped',
             }.get(state)
             item.setText(('%s · ' % translate(status) if status else '') + self._paths[row])
-            item.setToolTip(self._paths[row])
+            item.setData(Qt.UserRole, state)
+            if state in self.REVIEWABLE_STATES:
+                item.setFlags(item.flags() | Qt.ItemIsSelectable)
+                item.setToolTip(self._paths[row] + '\n' + translate('Open in task window to review'))
+            else:
+                item.setToolTip(self._paths[row])
+        self._active_row = active_seq
         if active_seq is not None:
             current = self.files.item(active_seq)
             if current is not None:
                 current.setText('▶ ' + self._paths[active_seq])
-                self.files.scrollToItem(current, QListWidget.PositionAtCenter)
+                if self.review.doc is None:
+                    self.files.scrollToItem(current, QListWidget.PositionAtCenter)
