@@ -306,6 +306,9 @@ class AgentSession(QObject):
                     raise ValueError(self.tr_ui('No unambiguous existing labels in the project format.'))
             else:
                 available=[(path,base) for path,base in entries if not exists_label(base)]
+                if not available:
+                    raise ValueError(self.tr_ui(
+                        'No images added. To edit existing labels, choose “Stage for rework” from the image menu.'))
             self.check_reservation(path for path,_ in available)
             self.staged.update(available)
             self.staged_rework.update(guards)
@@ -316,8 +319,10 @@ class AgentSession(QObject):
             self.update_monitor('Rework images staged' if rework else 'Waiting for the agent',
                                 str(len(self.staged)))
             self.show_monitor()
-            if not available:
-                self.w.status(self.tr_ui('No unlabeled images to add.'))
+            skipped = len(entries) - len(available)
+            if skipped:
+                self.w.status(self.tr_ui('Added {added} image(s); skipped {skipped} for this task mode.')
+                              .format(added=len(available), skipped=skipped))
         except (ValueError,OSError) as exc:
             QMessageBox.warning(self.w,self.tr_ui('Agent Task Window'),str(exc))
 
@@ -648,16 +653,22 @@ class AgentSession(QObject):
             count = self.monitor.preview.showBox(slot,label,points)
             return self.content(dict(box_id=slot, preview_count=count, saved=False))
         boxes=args.get('boxes',[])
-        if q.submit(job,token,args['outcome'],boxes,args.get('reason','')):
+        if name == 'edit_labels_and_next':
+            count=q.submit_edit(job,token,args['mode'],boxes,args.get('class_ids'))
+            saved=count is not None
+        else:
+            saved=q.submit(job,token,args['outcome'],boxes,args.get('reason',''))
+            count=len(boxes)
+        if saved:
             self.task_clock.record_submission(len(boxes))
             self.checkpoint_timing()
         self.monitor.preview.clearBoxes()
         self.issued=None
         row=self.row_for(r['image'])
-        if args['outcome']=='review':
+        if args.get('outcome')=='review':
             self.mark_review(row)
-        else:
-            self.w.fileModel.updateAnnotationCount(row,r['image'],len(boxes))
+        elif saved:
+            self.w.fileModel.updateAnnotationCount(row,r['image'],count)
             self.w.updateLabelStatistics()
         return self.deliver()
 
@@ -769,10 +780,13 @@ class AgentSession(QObject):
                   preview_width=image.width(),preview_height=image.height(),
                   coordinates='original oriented pixels, x right, y down, clockwise degrees',
                   live_preview='Only if the user enables live previews, call preview_box for each target. '
-                               'Always submit_and_next with all final boxes.',
+                               'Previews do not save boxes.',
                   format=q.ctx['format'],classes=q.ctx['classes'],allowed=json.loads(task['allowed']),
                   instructions=task['rules'],remaining=summary['remaining'])
         info.update(previous)
+        if previous:
+            info['label_submission'] = ('Use edit_labels_and_next for partial rework, or submit_and_next '
+                                        'with all final boxes only for full replacement. Use review if unsure.')
         if reworking:
             info.update(rework_id=summary['rework_id'],source_task_id=summary['source_task_id'])
         return self.content(info,encoded)

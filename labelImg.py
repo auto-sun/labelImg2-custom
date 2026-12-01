@@ -1743,11 +1743,11 @@ class MainWindow(QMainWindow, WindowMixin):
                         if not self.fileModel.isAgentLocked(idx)),key=lambda idx:idx.row())
         paths=[self.fileModel.data(idx,Qt.EditRole) for idx in indexes]
         agent=self.agentSession
-        add_task=QAction(agent.tr_ui('Add %d image(s) to Agent Task') % len(paths),self)
+        add_task=QAction(agent.tr_ui('Add to Agent Task (unlabeled only)'),self)
         add_task.setObjectName('stageAgentTask')
         add_task.triggered.connect(lambda:agent.stage_selection(paths))
         self.fileListContextMenu.addAction(add_task)
-        add_rework=QAction(agent.tr_ui('Stage %d image(s) for rework…') % len(paths),self)
+        add_rework=QAction(agent.tr_ui('Stage for rework (existing labels)'),self)
         add_rework.setObjectName('stageAgentRework')
         add_rework.triggered.connect(lambda:agent.stage_selection(paths,rework=True))
         self.fileListContextMenu.addAction(add_rework)

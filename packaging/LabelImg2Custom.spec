@@ -28,6 +28,7 @@ if not default_classes.is_file():
 project_data = [
     (str(project_root / 'img'), 'img'),
     (str(default_classes), 'data'),
+    (str(project_root / 'docs' / 'MCP_TOOLS_zh-CN.md'), 'docs'),
 ]
 for name in (
         'LICENSE', 'LICENSE-MIT-UPSTREAM', 'NOTICE.md',

@@ -8,7 +8,9 @@ import tempfile
 import uuid
 from collections import Counter
 from time import monotonic
+from xml.etree import ElementTree
 
+from .annotation_patch import merge_xml, merge_yolo
 from .pascal_voc_io import PascalVocReader, PascalVocWriter
 from .yolo_obb_io import YoloReader, save_yolo_annotations
 
@@ -91,7 +93,7 @@ def box_geometry(box, width, height, classes, allowed, fmt):
     return label, points, angle
 
 
-def write_boxes(path, image, width, height, classes, allowed, fmt, boxes):
+def write_boxes(path, image, width, height, classes, allowed, fmt, boxes, *, fragment=False):
     """Coordinates are original, display-oriented pixels; clockwise degrees."""
     writer = PascalVocWriter(os.path.basename(os.path.dirname(image)),
                              os.path.basename(image), [height, width, 3], localImgPath=image)
@@ -104,7 +106,12 @@ def write_boxes(path, image, width, height, classes, allowed, fmt, boxes):
                 writer.addRotatedBndBox(box['cx'], box['cy'], box['w'], box['h'], angle, label, False, '')
             else:
                 writer.addBndBox(*map(round, points[0] + points[2]), label, False, '')
-    if fmt == 'xml':
+    if fmt == 'xml' and fragment:
+        # A fragment only needs new objects; skip the full writer's whitespace formatting.
+        root = ElementTree.Element('annotation')
+        writer.appendObjects(root)
+        ElementTree.ElementTree(root).write(path, encoding='utf-8')
+    elif fmt == 'xml':
         writer.save(path)
     else:
         save_yolo_annotations(path,shapes,width,height,classes,fmt)
@@ -367,44 +374,90 @@ class AgentQueue:
                             (revision,w,h,r['job'],r['seq']))
 
     def submit(self,job,token,outcome,boxes,reason=''):
-        j = self.job(job)
         if outcome not in ('annotated','empty','review') or not isinstance(boxes,list) or len(boxes)>2000:
             raise ValueError('Invalid outcome or box list (max 2000)')
         if bool(boxes) != (outcome=='annotated') or not isinstance(reason,str) or len(reason)>1000:
             raise ValueError('Only annotated accepts boxes; explicitly choose empty or review')
         if outcome=='review' and not reason.strip():
             raise ValueError('Provide a review reason')
+        return self._submit(job,token,outcome,boxes,reason) is not None
+
+    def submit_edit(self,job,token,mode,boxes,replace_ids=None):
+        """Keep old boxes on disk; the MCP client supplies only new boxes."""
+        if not isinstance(boxes,list) or len(boxes)>2000:
+            raise ValueError('Invalid box list (max 2000)')
+        if mode == 'append':
+            if replace_ids is not None:
+                raise ValueError('append does not accept class_ids')
+            replace_ids = []
+        elif mode == 'replace_classes':
+            classes = self.ctx['classes']
+            allowed = json.loads(self.job(job)['allowed'])
+            if (not isinstance(replace_ids,list) or not 1 <= len(replace_ids) <= len(classes)
+                    or any(type(i) is not int or not 0 <= i < len(classes)
+                           or classes[i] not in allowed for i in replace_ids)
+                    or len(set(replace_ids)) != len(replace_ids)):
+                raise ValueError('replace_classes requires distinct class_ids from the allowed task classes')
+        else:
+            raise ValueError('Invalid label edit mode')
+        return self._submit(job,token,None,boxes,'',edit=set(replace_ids))
+
+    def _submit(self,job,token,outcome,boxes,reason,edit=None):
+        j = self.job(job)
         r = self.db.execute('SELECT * FROM frame WHERE job=? AND token=?',(job,token)).fetchone()
         if r is None:
             raise ValueError('Image token does not belong to this task')
         if r['state'] not in ('pending','writing'):
-            return False  # Lost response or duplicate submission; do not write twice.
+            return None  # Lost response or duplicate submission; do not write twice.
         if self.head(job)['token']!=token or not r['stamp'] or stamp(inside(r['image'],self.ctx['images']))!=r['stamp']:
             raise ValueError('Stale or unissued image; explicitly resume the task')
         target = self.target(r)
         guard = self.rework_guard(r)
+        if edit is not None and guard is None:
+            raise ValueError('Label edits require an existing label in an authorized rework task')
         if not self.label_writable(r, guard):
             raise ValueError('A label already exists or changed. Resume to skip it; never overwrite.')
         if outcome=='review':
             self.finish(r,'review',reason)
-            return True
+            return 0
         folder=os.path.dirname(target)
         os.makedirs(folder,exist_ok=True)
         fd,tmp=tempfile.mkstemp(dir=folder,prefix='.labelimg-agent-')
         os.close(fd)
         try:
-            write_boxes(tmp,r['image'],r['w'],r['h'],self.ctx['classes'],json.loads(j['allowed']),
-                        self.ctx['format'],boxes)
+            fmt, classes = self.ctx['format'], self.ctx['classes']
+            count = len(boxes)
+            write_boxes(tmp,r['image'],r['w'],r['h'],classes,json.loads(j['allowed']),
+                        fmt,boxes,fragment=edit is not None)
+            unchanged = False
+            if edit is not None:
+                with open(target,'rb') as stream:
+                    original = stream.read()
+                if hashlib.sha256(original).hexdigest() != guard['digest']:
+                    raise ValueError('Existing label changed while preparing the edit')
+                with open(tmp,'rb') as stream:
+                    new = stream.read() if boxes else b''
+                if fmt == 'xml':
+                    merged, kept = merge_xml(original,new,{classes[i] for i in edit})
+                else:
+                    merged, kept = merge_yolo(original,new,fmt,edit)
+                count += kept
+                outcome = 'annotated' if count else 'empty'
+                unchanged = merged == original
+                with open(tmp,'wb') as stream:
+                    stream.write(merged)
             if stamp(r['image']) != r['stamp']:
                 raise ValueError('Image changed while validating boxes')
-            if guard:
+            if guard and not unchanged:
                 self.backup_label(r, target, guard['digest'])
             with self.db:
                 self.db.execute("UPDATE frame SET state='writing',expected=?,outcome=? WHERE job=? AND token=?",
                                 (digest(tmp),outcome,job,token))
             if not self.label_writable(r, guard):
                 raise ValueError('Label appeared or changed while saving')
-            if guard:
+            if unchanged:
+                pass  # Advance without touching the original file or its timestamp.
+            elif guard:
                 os.replace(tmp, target)  # Explicit rework, with the original backed up.
             elif os.name=='nt':
                 os.rename(tmp,target)  # Windows rename refuses an existing destination.
@@ -414,7 +467,7 @@ class AgentQueue:
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
-        return True
+        return count
 
     def summary(self,job,details=True):
         self.job(job)

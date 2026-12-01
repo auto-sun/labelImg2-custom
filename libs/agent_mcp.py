@@ -34,7 +34,7 @@ TOOLS={
     'preview_box':('Show ONE detected box immediately on the current LabelImg2 canvas. Call as soon as '
                    'you locate each target, before looking for the next. Use a per-image box_id (1..2000); '
                    'repeat the same ID to correct it. Live preview only: does not save or advance. '
-                   'Use original oriented image pixels and clockwise degrees. Finally submit all final boxes.',
+                   'Use original oriented image pixels and clockwise degrees. Previewing does not save boxes.',
                    obj(dict(task_id=STR,image_token=STR,image_revision=STR,
                             box_id={'type':'integer','minimum':1,'maximum':2000},box=BOX),
                        ['task_id','image_token','image_revision','box_id','box'])),
@@ -48,10 +48,25 @@ TOOLS={
                            use_staged={'type':'boolean'},classes={'type':'array','items':STR},resume_task_id=STR))),
     'submit_and_next':('Submit the issued image exactly once and receive the next image. Geometry in original '
                        'oriented image pixels, clockwise angle_deg. Use exact class IDs. '
-                       'annotated requires boxes; empty means confirmed background; review requires reason and writes no label.',
+                       'annotated requires boxes; empty means confirmed background; review requires reason and writes no label. '
+                       'This replaces the entire label on rework; use edit_labels_and_next for partial changes.',
                        obj(dict(task_id=STR,image_token=STR,image_revision=STR,outcome={'enum':['annotated','empty','review']},
                                 boxes={'type':'array','maxItems':2000,'items':BOX},reason=STR),
                            ['task_id','image_token','image_revision','outcome'])),
+    'edit_labels_and_next':(
+        'Edit an existing label for the issued image in an authorized rework task, then get the next image. '
+        'Only use when the user requests partial edits. Read previous_annotations first. '
+        'append keeps every existing box, adding only the supplied new boxes (boxes=[] leaves the label unchanged). '
+        'replace_classes removes ALL old boxes for class_ids and adds the supplied final replacements; '
+        'old boxes of other classes stay as-is. Replacement boxes may use any allowed class, including a new class '
+        'for a class rename. For replace_classes, boxes=[] removes those classes; do this only if explicitly requested. '
+        'Do not include retained old boxes. Use exact class IDs and original oriented pixels, clockwise angle_deg.',
+        obj(dict(task_id=STR,image_token=STR,image_revision=STR,
+                 mode={'type':'string','enum':['append','replace_classes']},
+                 class_ids={'type':'array','minItems':1,'uniqueItems':True,
+                            'items':{'type':'integer','minimum':0}},
+                 boxes={'type':'array','maxItems':2000,'items':BOX}),
+            ['task_id','image_token','image_revision','mode','boxes'])),
     'task_status':('Read project classes and saved progress, including review filenames. No writes or image navigation.',
                    obj(dict(task_id=STR))),
     'request_rework':(
@@ -122,7 +137,8 @@ def serve(instream=None,outstream=None,call=request_gui):
                             'relative paths to start_task. Use use_staged:true for the human\'s file-list selection. '
                             'For live annotation, call preview_box '
                             'immediately for each target as you identify it; do not wait until the image is done. '
-                            'Then submit_and_next with the full final list (previews are not saved); loop until complete. '
+                            'For new labels or full rework, use submit_and_next with all final boxes (previews are not saved). '
+                            'For partial rework, use edit_labels_and_next instead; never resend the boxes to be kept. '
                                          'Do not resume a task the user stopped without permission. '
                                          'Use request_rework only when the user explicitly asks to redo saved labels. '
                                          'Rework returns the first image directly; do not wait for another approval. '

@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from xml.etree import ElementTree
 
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 from PyQt5.QtCore import QEvent, QItemSelectionModel, QPoint, QPointF, Qt
@@ -141,6 +142,119 @@ class AgentTests(unittest.TestCase):
     def submit(self,info,outcome,**kw):
         return self.call('submit_and_next',outcome=outcome,
                          **{k:info[k] for k in ('task_id','image_token','image_revision')},**kw)
+
+    def edit(self, info, mode, boxes, **kw):
+        return self.call('edit_labels_and_next', mode=mode, boxes=boxes,
+                         **{k:info[k] for k in ('task_id','image_token','image_revision')}, **kw)
+
+    def stage_rework(self, *indices):
+        self.s.stage_selection([str(self.images / ('%d.png' % i)) for i in indices],
+                               rework=True)
+        return self.start(use_staged=True)
+
+    def test_append_rework_keeps_original_obb_lines_and_counts_only_new_boxes_for_timing(self):
+        path = self.labels / '0.txt'
+        old = (b'\xef\xbb\xbf# old annotation\r\n'
+               b'0  0.123456789 0.1 0.5 0.1 0.5 0.61 0.15 0.6  \r\n'
+               b'1 0.2 0.2 0.4 0.2 0.4 0.4 0.2 0.4')
+        path.write_bytes(old)
+        (self.labels / '1.txt').write_bytes(b'')
+        first = self.stage_rework(0, 1)
+        self.assertEqual(['apple', 'pipe_row'],
+                         [box['label'] for box in first['previous_annotations']])
+        second = self.edit(first, 'append', [self.box])
+        self.assertEqual('1.png', second['image'])
+        new = path.read_bytes()
+        self.assertTrue(new.startswith(old + b'\r\n1 '))
+        self.assertEqual(4, len(new.splitlines()))
+        self.assertEqual(3, self.w.fileModel.annotationCount(self.w.fileModel.index(0)))
+        self.assertEqual(1, self.s.task_clock.snapshot()[2])
+        backup = Path(self.s.queue.backup_root) / first['task_id'] / '0.txt.bak'
+        self.assertEqual(old, backup.read_bytes())
+        self.assertEqual(second['image_token'], self.edit(first, 'append', [self.box])['image_token'])
+        self.assertEqual(new, path.read_bytes())
+        self.submit(second, 'empty')
+
+    def test_replace_yolo_classes_keeps_other_rows_and_rejects_wrong_format(self):
+        self.w.annotationFormat = 'yolo'
+        self.s.queue = AgentQueue(self.db, self.s.context())
+        path = self.labels / '0.txt'
+        kept = b'0  0.4123456789 0.50 0.20 0.30\n'
+        path.write_bytes(b'1 .4 .4 .2 .2\n' + kept + b'1 .6 .6 .2 .2\n')
+        bad = self.labels / '1.txt'
+        wrong_format = b'0 .1 .1 .5 .1 .5 .5 .1 .5\n'
+        bad.write_bytes(wrong_format)
+        first = self.stage_rework(0, 1)
+        second = self.edit(first, 'replace_classes', [dict(self.box, angle_deg=0)], class_ids=[1])
+        self.assertEqual(kept + b'1 0.55 0.5 0.3 0.125\n', path.read_bytes())
+        with self.assertRaisesRegex(ValueError, 'format differs'):
+            self.edit(second, 'append', [dict(self.box, angle_deg=0)])
+        self.assertEqual(wrong_format, bad.read_bytes())
+
+    def test_replace_xml_class_can_relabel_and_keeps_other_objects_and_metadata(self):
+        self.w.annotationFormat = 'xml'
+        self.s.queue = AgentQueue(self.db, self.s.context())
+        path = self.labels / '0.xml'
+        old = (b'<annotation verified="yes"><filename>0.png</filename>'
+               b'<size><width>100</width><height>80</height><depth>3</depth></size>'
+               b'<source><database>My source</database></source>'
+               b'<object custom="keep"><name>apple</name><difficult>1</difficult>'
+               b'<extra>keep  both spaces</extra><robndbox><cx>30.123456789</cx><cy>20</cy>'
+               b'<w>8</w><h>10</h><angle>0.135792468</angle></robndbox></object>'
+               b'<object><name>pipe_row</name><bndbox><xmin>20</xmin><ymin>20</ymin>'
+               b'<xmax>30</xmax><ymax>30</ymax></bndbox></object></annotation>')
+        path.write_bytes(old)
+        self.s.stage_selection([str(self.images / '0.png')], rework=True)
+        first = self.call('start_task', use_staged=True, instructions='Replace pipes with apples')
+        done = self.edit(first, 'replace_classes', [dict(self.box, class_id=0)], class_ids=[1])
+        self.assertTrue(done['complete'])
+        root = ElementTree.parse(path).getroot()
+        self.assertEqual('yes', root.get('verified'))
+        self.assertEqual('My source', root.findtext('source/database'))
+        retained, added = root.findall('object')
+        self.assertEqual(ElementTree.tostring(ElementTree.fromstring(old).find('object')),
+                         ElementTree.tostring(retained))
+        self.assertEqual('apple', added.findtext('name'))
+        self.assertAlmostEqual(0.5235987756, float(added.findtext('robndbox/angle')))
+        self.assertEqual(old, (Path(self.s.queue.backup_root) / first['task_id'] / '0.xml.bak').read_bytes())
+
+    def test_partial_rework_requires_guard_revision_and_allowed_classes(self):
+        first = self.start(count=1)
+        with self.assertRaisesRegex(ValueError, 'authorized rework'):
+            self.edit(first, 'append', [self.box])
+        self.assertFalse(list(self.labels.iterdir()))
+        self.submit(first, 'annotated', boxes=[self.box])
+        path = self.labels / '0.txt'
+        old = path.read_bytes()
+        first = self.stage_rework(0)
+        with self.assertRaisesRegex(ValueError, 'revision changed'):
+            self.edit(dict(first, image_revision='stale'), 'append', [self.box])
+        for ids in ([], [0], [True], [1, 1], [{}]):
+            with self.subTest(ids=ids), self.assertRaisesRegex(ValueError, 'distinct class_ids'):
+                self.edit(first, 'replace_classes', [self.box], class_ids=ids)
+        with self.assertRaisesRegex(ValueError, 'append does not accept'):
+            self.edit(first, 'append', [self.box], class_ids=[1])
+        self.assertEqual(old, path.read_bytes())
+        changed = old + b'\n'
+        path.write_bytes(changed)
+        with self.assertRaisesRegex(ValueError, 'label.*changed'):
+            self.edit(first, 'append', [self.box])
+        self.assertEqual(changed, path.read_bytes())
+        self.assertFalse(Path(self.s.queue.backup_root).exists())
+
+    def test_append_without_new_boxes_is_a_noop_and_can_be_reworked_again(self):
+        first = self.start(count=1)
+        self.submit(first, 'annotated', boxes=[self.box])
+        path = self.labels / '0.txt'
+        old, mtime = path.read_bytes(), path.stat().st_mtime_ns
+        first = self.stage_rework(0)
+        self.assertTrue(self.edit(first, 'append', [])['complete'])
+        self.assertEqual((old, mtime), (path.read_bytes(), path.stat().st_mtime_ns))
+        self.assertFalse(Path(self.s.queue.backup_root).exists())
+        again = self.call('request_rework', task_id=first['task_id'], instructions='Remove pipes')
+        done = self.edit(again, 'replace_classes', [], class_ids=[1])
+        self.assertEqual(1, done['empty'])
+        self.assertEqual(b'', path.read_bytes())
 
     def test_rework_whole_batch_starts_without_a_popup_and_backs_up_only_agent_outputs(self):
         first = self.start(count=4)
@@ -405,6 +519,55 @@ class AgentTests(unittest.TestCase):
         self.assertFalse((self.labels/'2.txt').exists())
         with self.assertRaises(ValueError):
             self.submit(b,'empty')
+
+    def test_right_click_labeled_image_reports_no_normal_add_but_stages_rework(self):
+        path = self.labels / '1.txt'
+        path.write_bytes(b'')  # An empty label file is still an existing label.
+        self.w.resize(1000,800)
+        self.w.show()
+        self.app.processEvents()
+        index = self.w.fileModel.index(1)
+        pos = self.w.fileListView.visualRect(index).center()
+
+        def choose(action_name):
+            def trigger(*_):
+                actions = self.w.fileListContextMenu.actions()
+                next(a for a in actions if a.objectName() == action_name).trigger()
+            with patch.object(self.w.fileListContextMenu, 'exec_', side_effect=trigger):
+                self.w.showFileListContextMenu(pos)
+
+        with patch.object(QMessageBox, 'warning') as warning:
+            choose('stageAgentTask')
+        warning.assert_called_once()
+        self.assertEqual(self.s.tr_ui(
+            'No images added. To edit existing labels, choose “Stage for rework” from the image menu.'),
+            warning.call_args.args[2])
+        self.assertFalse(self.s.monitor.isVisible())
+        self.assertEqual('Waiting for a task', self.s.window_state)
+        self.assertEqual(0, self.call('task_status')['staged_count'])
+        self.assertFalse(self.w.fileModel.isAgentLocked(index))
+
+        choose('stageAgentRework')
+        self.assertEqual(1, self.call('task_status')['staged_count'])
+        self.assertEqual('rework', self.call('task_status')['staged_mode'])
+        self.assertEqual('1.png', self.s.monitor.files.item(0).text())
+        self.assertTrue(self.w.fileModel.isAgentLocked(index))
+        first = self.start(use_staged=True)
+        self.assertEqual('1.png', first['image'])
+        self.assertEqual([], first['previous_annotations'])
+        self.assertEqual(b'', path.read_bytes())
+
+    def test_mixed_normal_selection_reports_only_actually_staged_images(self):
+        (self.labels / '0.txt').write_bytes(b'')
+        with patch.object(self.w, 'status') as status:
+            self.s.stage_selection([str(self.images / '0.png'), str(self.images / '1.png')])
+        self.assertEqual(1, self.call('task_status')['staged_count'])
+        self.assertEqual('1', self.s.window_progress)
+        self.assertEqual(1, self.s.monitor.files.count())
+        self.assertEqual('1.png', self.s.monitor.files.item(0).text())
+        self.assertFalse(self.w.fileModel.isAgentLocked(self.w.fileModel.index(0)))
+        status.assert_any_call(self.s.tr_ui('Added {added} image(s); skipped {skipped} for this task mode.')
+                               .format(added=1, skipped=1))
 
     def test_candidate_filters_no_locks_and_cannot_open_external_paths(self):
         (self.labels/'1.txt').write_bytes(b'')
@@ -741,7 +904,8 @@ class AgentTests(unittest.TestCase):
                     rpc('initialize',{'protocolVersion':'2025-11-25'})
                     proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
                     self.assertEqual({'start_task','task_status','submit_and_next','preview_box',
-                                      'list_images','inspect_image','request_rework','start_rework'},
+                                      'list_images','inspect_image','request_rework','start_rework',
+                                      'edit_labels_and_next'},
                                      {t['name'] for t in rpc('tools/list',{})['tools']})
                     page=json.loads(tool('list_images',limit=2,unlabeled_only=True)[0]['text'])
                     names=[item['image'] for item in page['images']]
@@ -758,6 +922,14 @@ class AgentTests(unittest.TestCase):
                         blocks=tool('submit_and_next',**ids,outcome='annotated',boxes=[self.box])
                     self.assertTrue(json.loads(blocks[0]['text'])['complete'])
                     self.assertEqual(2,json.loads(tool('task_status')[0]['text'])['annotated'])
+                    rework=tool('request_rework',task_id=ids['task_id'],images=[names[0]],
+                                instructions='Add a missed box and preserve the existing one')
+                    meta=json.loads(rework[0]['text'])
+                    self.assertEqual(1,len(meta['previous_annotations']))
+                    ids={k:meta[k] for k in ('task_id','image_revision','image_token')}
+                    edited=tool('edit_labels_and_next',**ids,mode='append',boxes=[dict(self.box,cx=70)])
+                    self.assertTrue(json.loads(edited[0]['text'])['complete'])
+                    self.assertEqual(2,len((self.labels/'0.txt').read_bytes().splitlines()))
                 except Exception as exc:
                     errors.append(exc)
                 finally:
