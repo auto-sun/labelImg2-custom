@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import time
+import uuid
 from PyQt5.QtCore import QCoreApplication
 from PyQt5.QtNetwork import QLocalSocket
 
@@ -19,6 +20,7 @@ def obj(props, required=()):
 
 STR={'type':'string'}
 NUM={'type':'number'}
+BRIDGE_ID = uuid.uuid4().hex
 BOX=obj(dict(class_id={'type':'integer','minimum':0},cx=NUM,cy=NUM,w=NUM,h=NUM,angle_deg=NUM),
         ['class_id','cx','cy','w','h'])
 TOOLS={
@@ -40,7 +42,7 @@ TOOLS={
                        ['task_id','image_token','image_revision','box_id','box'])),
     'start_task':('Supply instructions and either images (exact relative paths from list_images), '
                   'use_staged:true (UI right-click selection), count, or all_remaining:true. '
-                  'Only one running task; the human annotates other images in the main window. '
+                  'For several independently running tasks, prefer list_tasks and claim_task. '
                   'Use resume_task_id alone to resume. Ordinary tasks skip existing labels; '
                   'the separately staged rework list starts directly and offers the original boxes.',
                   obj(dict(instructions=STR,count={'type':'integer','minimum':1},all_remaining={'type':'boolean'},
@@ -67,6 +69,19 @@ TOOLS={
                             'items':{'type':'integer','minimum':0}},
                  boxes={'type':'array','maxItems':2000,'items':BOX}),
             ['task_id','image_token','image_revision','mode','boxes'])),
+    'list_tasks':('List task tabs the user created in this project, with IDs, names, modes, states, and progress. '
+                  'Do not pick a task other than the one the user told you to work on.',
+                  obj({})),
+    'claim_task':('Claim a queued task by its exact returned ID and receive its first image. Each task has one '
+                  'owner; use a separate MCP connection for each simultaneous agent. '
+                  'A repeat by the same owner returns the current image without taking another task. '
+                  'Optional instructions and classes refine this task before the first claim.',
+                  obj(dict(task_id=STR,worker_name={'type':'string','maxLength':60},
+                           instructions=STR,classes={'type':'array','items':STR}), ['task_id'])),
+    'current_task_image':('For the owning MCP connection, recover the current image of a claimed task, '
+                          'or fetch the next available frame after continuation_required. '
+                          'Never sends images owned by another agent.',
+                          obj(dict(task_id=STR), ['task_id'])),
     'task_status':('Read project classes and saved progress, including review filenames. No writes or image navigation.',
                    obj(dict(task_id=STR))),
     'request_rework':(
@@ -88,17 +103,17 @@ TOOLS={
 VERSIONS=('2025-11-25','2025-06-18','2025-03-26','2024-11-05')
 
 
-def request_gui(name,args):
+def request_gui(name,args,*,timeout=60):
     socket=QLocalSocket()
     socket.connectToServer(endpoint())
-    if not socket.waitForConnected(2500):
+    if not socket.waitForConnected(min(2500,int(timeout*1000))):
         raise ValueError('Open the image project in LabelImg2 and enable Settings > Agent access (MCP).')
-    wire=json.dumps([name,args],allow_nan=False).encode()+b'\n'
+    wire=json.dumps([name,args,BRIDGE_ID],allow_nan=False).encode()+b'\n'
     if len(wire)>1024*1024:
         raise ValueError('Request too large')
     socket.write(wire)
     data=bytearray()
-    deadline=time.monotonic()+60
+    deadline=time.monotonic()+timeout
     while b'\n' not in data:
         if not socket.bytesAvailable() and not socket.waitForReadyRead(max(1,int((deadline-time.monotonic())*1000))):
             if not socket.bytesAvailable():
@@ -116,6 +131,7 @@ def serve(instream=None,outstream=None,call=request_gui):
     app=QCoreApplication.instance() or QCoreApplication([])
     instream=instream or sys.stdin.buffer
     outstream=outstream or sys.stdout.buffer
+    opened_tasks=False
     for raw in instream:
         id_=None
         try:
@@ -132,7 +148,9 @@ def serve(instream=None,outstream=None,call=request_gui):
                 ver=params.get('protocolVersion')
                 result=dict(protocolVersion=ver if ver in VERSIONS else VERSIONS[0],
                             capabilities={'tools':{}},serverInfo=dict(name='labelimg2',version=__version__),
-                            instructions='Follow user task instructions. To pick images, call list_images; '
+                            instructions='Follow user task instructions. For a task tab the user created, call list_tasks, '
+                            'then claim_task for the exact task ID assigned to you. Do not claim another task. '
+                            'To pick images, call list_images; '
                             'use inspect_image when the filter depends on visual contents, then pass selected '
                             'relative paths to start_task. Use use_staged:true for the human\'s file-list selection. '
                             'For live annotation, call preview_box '
@@ -156,6 +174,8 @@ def serve(instream=None,outstream=None,call=request_gui):
                 if set(args)-schema['properties'].keys() or set(schema['required'])-args.keys():
                     raise ValueError('Unknown or missing arguments')
                 try:
+                    if name in ('claim_task','start_task','request_rework'):
+                        opened_tasks=True
                     result={'content':call(name,args)}
                 except Exception as exc:
                     result={'isError':True,'content':[dict(type='text',text=str(exc))]}
@@ -165,6 +185,14 @@ def serve(instream=None,outstream=None,call=request_gui):
         except Exception as exc:
             code=-32700 if isinstance(exc,json.JSONDecodeError) else -32601 if isinstance(exc,NotImplementedError) else -32602
             reply=dict(jsonrpc='2.0',id=id_,error=dict(code=code,message=str(exc)))
-        outstream.write(json.dumps(reply,ensure_ascii=True).encode()+b'\n')
-        outstream.flush()
+        try:
+            outstream.write(json.dumps(reply,ensure_ascii=True).encode()+b'\n')
+            outstream.flush()
+        except BrokenPipeError:
+            break
+    if opened_tasks and call is request_gui:
+        try:
+            request_gui('_disconnect_managed_worker',{},timeout=.7)
+        except (ValueError,OSError):
+            pass  # The authorized GUI may already be closed.
     return 0

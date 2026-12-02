@@ -498,10 +498,11 @@ class AgentTests(unittest.TestCase):
         self.assertEqual([1,2,3],sorted(i.row() for i in self.w.filesm.selectedIndexes()))
         def choose(*_):
             actions = self.w.fileListContextMenu.actions()
-            self.assertIn('stageAgentRework', [action.objectName() for action in actions])
-            next(action for action in actions if action.objectName() == 'stageAgentTask').trigger()
-        with patch.object(self.w.fileListContextMenu,'exec_',side_effect=choose):
+            next(action for action in actions if action.objectName() == 'newAgentTask').trigger()
+        with (patch.object(self.w.fileListContextMenu,'exec_',side_effect=choose),
+              patch.object(self.s.managed, 'show_create', side_effect=self.s.stage_selection) as create):
             self.w.showFileListContextMenu(last)
+        create.assert_called_once_with([str(self.images / ('%d.png' % i)) for i in (1,2,3)])
         self.assertEqual(3,self.call('task_status')['staged_count'])
         self.assertEqual('0.png',Path(self.w.filePath).name)
         for row in (1,2,3):
@@ -520,24 +521,14 @@ class AgentTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.submit(b,'empty')
 
-    def test_right_click_labeled_image_reports_no_normal_add_but_stages_rework(self):
+    def test_legacy_labeled_image_reports_no_normal_add_but_stages_rework(self):
         path = self.labels / '1.txt'
         path.write_bytes(b'')  # An empty label file is still an existing label.
-        self.w.resize(1000,800)
-        self.w.show()
-        self.app.processEvents()
         index = self.w.fileModel.index(1)
-        pos = self.w.fileListView.visualRect(index).center()
-
-        def choose(action_name):
-            def trigger(*_):
-                actions = self.w.fileListContextMenu.actions()
-                next(a for a in actions if a.objectName() == action_name).trigger()
-            with patch.object(self.w.fileListContextMenu, 'exec_', side_effect=trigger):
-                self.w.showFileListContextMenu(pos)
+        image = str(self.images / '1.png')
 
         with patch.object(QMessageBox, 'warning') as warning:
-            choose('stageAgentTask')
+            self.s.stage_selection([image])
         warning.assert_called_once()
         self.assertEqual(self.s.tr_ui(
             'No images added. To edit existing labels, choose “Stage for rework” from the image menu.'),
@@ -547,7 +538,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(0, self.call('task_status')['staged_count'])
         self.assertFalse(self.w.fileModel.isAgentLocked(index))
 
-        choose('stageAgentRework')
+        self.s.stage_selection([image], rework=True)
         self.assertEqual(1, self.call('task_status')['staged_count'])
         self.assertEqual('rework', self.call('task_status')['staged_mode'])
         self.assertEqual('1.png', self.s.monitor.files.item(0).text())
@@ -905,7 +896,7 @@ class AgentTests(unittest.TestCase):
                     proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
                     self.assertEqual({'start_task','task_status','submit_and_next','preview_box',
                                       'list_images','inspect_image','request_rework','start_rework',
-                                      'edit_labels_and_next'},
+                                      'edit_labels_and_next','list_tasks','claim_task','current_task_image'},
                                      {t['name'] for t in rpc('tools/list',{})['tools']})
                     page=json.loads(tool('list_images',limit=2,unlabeled_only=True)[0]['text'])
                     names=[item['image'] for item in page['images']]

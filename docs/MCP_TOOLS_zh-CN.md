@@ -8,6 +8,9 @@
 
 | 工具 | 用途 | 调用参数 |
 | --- | --- | --- |
+| `list_tasks` | 列出用户新建的任务页，查看名称、任务 ID、类型、状态和进度。 | 无参数。只领取用户明确分给你的任务；不要自行改领另一项。 |
+| `claim_task` | 领取一个待领任务并取得第一张图；同一连接重复领取自己的运行中任务会返回当前图。 | 必填 `task_id`。可选 `worker_name`（任务页显示的智能体名）、`instructions`、`classes`，后两项只在初次领取前更新任务规则。 |
+| `current_task_image` | 用原领取连接重新取得本任务当前待标图，例如超时后确认，或收到 `continuation_required`。 | 必填 `task_id`。其他连接无权取图或提交。 |
 | `task_status` | 查看项目类别、格式、任务进度和待复核清单，不写入也不切图。 | 可选 `task_id`；不传时查看活动任务或最近任务。可读 `classes`、`format`、`active`、`staged_count`、`staged_mode`。 |
 | `list_images` | 分页查找候选图，不领取、不锁定。 | 可选 `folder`（项目相对目录）、`contains`（文件名包含）、`unlabeled_only`、`staged_only`、`offset`、`limit`（1–200，默认 100）。返回 `images` 和 `next_offset`；即使本页为空，也要继续到 `next_offset: null`。 |
 | `inspect_image` | 只读取一张候选图，用来判断是否入选。 | 必填 `image`，传 `list_images` 返回的准确相对路径。已领到的当前图不需要再次读取。 |
@@ -35,10 +38,10 @@
 
 ## 标注时怎么调用
 
-1. 先用 `task_status` 核对项目和待领模式。用户已挑图时用 `start_task(use_staged=true, instructions=...)`；只有用户要求自行挑图，才用 `list_images`、必要时 `inspect_image`，然后将路径传给 `start_task(images=...)`。
+1. 用户在 LabelImg2 创建任务页后，用 `list_tasks` 找到用户指定的名称/ID，然后调用 `claim_task(task_id=..., worker_name=...)`。任务类型已由用户选定：`annotation` 是打新标签，`rework` 是修改已有标签。每个并行智能体应使用独立的 MCP stdio 连接（独立桥接进程），不要让两个智能体共享同一个 MCP 连接。只有一个待领任务时，旧提示词的 `start_task(use_staged=true)` 仍能领取；有多个时必须用具体 ID，不能猜。只有用户要求自行挑图，才用 `list_images`、必要时 `inspect_image`，然后将路径传给兼容工具 `start_task(images=...)`。
 2. 看当前返回的图片。默认每张图一次性提交，只有用户明确要逐框实时预览，才在定位到每个目标时调用 `preview_box`。预览不会保存。
 3. 普通标注或用户明确要求整图重做时，调用 `submit_and_next`。没有目标才交 `empty`；不确定时交 `review`，写明原因。成功后直接处理下一张。
-4. 收到 `complete: true` 或达到用户指定范围即停止。超时、断开或收到 `continuation_required: true` 时先查询 `task_status`，不要盲目重发旧凭证或新开任务；只有用户授权续做时，才用 `start_task(resume_task_id=...)`。用户点了停止，不要擅自恢复。
+4. 收到 `complete: true` 或达到用户指定范围即停止。超时或收到 `continuation_required: true` 时先查 `task_status(task_id=...)`；仍是原领取连接时用 `current_task_image` 取得有效图片凭证。用户点击任务页签的「×」并确认后会停止并删除任务记录、释放剩余图片，旧任务 ID 和凭证不再有效；仅切换页签不会停止。正常断开连接或关闭软件会暂停任务；异常断开若仍显示运行中，请让用户使用页内「停止当前任务」，保留记录，再点击「重新开放领取」。只有用户授权并重新开放领取后，才重新调用 `claim_task`，不要重发旧凭证。旧任务使用兼容的 `resume_task_id`。
 
 ## 增量返工：`edit_labels_and_next`
 

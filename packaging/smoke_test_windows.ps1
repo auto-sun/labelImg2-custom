@@ -23,6 +23,9 @@ public static class LabelImg2WindowProbe {
     [DllImport("user32.dll")]
     private static extern bool IsWindowVisible(IntPtr hWnd);
 
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindowAsync(IntPtr hWnd, int command);
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
 
@@ -34,10 +37,19 @@ public static class LabelImg2WindowProbe {
         EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
             uint processId;
             GetWindowThreadProcessId(hWnd, out processId);
-            if (processId == (uint)targetProcessId && IsWindowVisible(hWnd)) {
+            if (processId == (uint)targetProcessId) {
                 var text = new StringBuilder(1024);
                 GetWindowText(hWnd, text, text.Capacity);
-                if (text.Length > 0) titles.Add(text.ToString());
+                if (text.Length == 0) return true;
+                string title = text.ToString();
+                if (IsWindowVisible(hWnd)) {
+                    titles.Add(title);
+                } else if (title.StartsWith("labelImg2", StringComparison.OrdinalIgnoreCase)) {
+                    // SW_HIDE from this test's Start-Process can survive
+                    // Qt's first show. Reveal only our test main window,
+                    // without activating it, and wait for the next poll.
+                    ShowWindowAsync(hWnd, 4); // SW_SHOWNOACTIVATE
+                }
             }
             return true;
         }, IntPtr.Zero);

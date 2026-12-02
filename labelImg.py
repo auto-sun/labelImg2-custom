@@ -48,11 +48,13 @@ from libs.labelShortcutDialog import (LabelShortcutDialog,
 from libs.classFileDialog import (ClassFileDialog, ClassFileError,
                                   read_class_file)
 from libs.trash_utils import TrashError, move_to_trash
-from libs.ui_geometry import available_screen_geometry
+from libs.main_window_display import (MainWindowDisplayGuard,
+                                      configure_application_display, place_on_primary)
 from libs.i18n import LANGUAGES, LanguageManager, translate as translateUi
 from libs.userGuide import UserGuideDialog
 from libs.welcome import WelcomePage
 from libs.agent_session import AgentSession
+from libs.workspace_style import apply_workspace_style
 from libs.window_motion import WindowMotion, menu_rect
 from libs.release_tour import ReleaseTourController
 
@@ -815,25 +817,7 @@ class MainWindow(QMainWindow, WindowMixin):
             else:
                 self.recentFiles = recentFileQStringList = settings.get(SETTING_RECENT_FILES)
 
-        available = available_screen_geometry(self)
-        defaultSize = QSize(
-            min(1200, max(760, int(available.width() * 0.86))),
-            min(820, max(520, int(available.height() * 0.85))))
-        size = settings.get(SETTING_WIN_SIZE, defaultSize)
-        if not isinstance(size, QSize):
-            size = defaultSize
-        size = QSize(
-            min(available.width(), max(min(760, available.width()),
-                                       size.width())),
-            min(available.height(), max(min(520, available.height()),
-                                        size.height())))
-        position = settings.get(SETTING_WIN_POSE)
-        if not isinstance(position, QPoint) or not available.contains(
-                QRect(position, size)):
-            position = available.center() - QPoint(
-                size.width() // 2, size.height() // 2)
-        self.resize(size)
-        self.move(position)
+        place_on_primary(self, settings.get(SETTING_WIN_SIZE), settings.get(SETTING_WIN_POSE))
         saveDir = settings.get(SETTING_SAVE_DIR, None)
         self.lastOpenDir = settings.get(SETTING_LAST_OPEN_DIR, None)
         self.recentImageDirs = list(settings.get('recentImageDirs', []) or [])
@@ -921,6 +905,9 @@ class MainWindow(QMainWindow, WindowMixin):
         self.autoTourAction.toggled.connect(self.releaseTour.setAutomatic)
         self.menus.settings.addAction(self.autoTourAction)
         self.languageManager.apply()
+        apply_workspace_style(self)
+        self.updateDockViewMinimums()
+        self.displayGuard = MainWindowDisplayGuard(self, self.refreshDisplayLayout)
 
         # If only a saved labels directory is available, inspect its format in
         # the background. When an image directory is restored, its own scan
@@ -1631,6 +1618,7 @@ class MainWindow(QMainWindow, WindowMixin):
         self.languageManager.apply(language)
         if hasattr(self, 'agentSession'):
             self.agentSession.update_monitor()
+            self.agentSession.managed.translate()
         self.statusBar().showMessage(
             LANGUAGES[language][0], 3000)
         return True
@@ -1743,14 +1731,10 @@ class MainWindow(QMainWindow, WindowMixin):
                         if not self.fileModel.isAgentLocked(idx)),key=lambda idx:idx.row())
         paths=[self.fileModel.data(idx,Qt.EditRole) for idx in indexes]
         agent=self.agentSession
-        add_task=QAction(agent.tr_ui('Add to Agent Task (unlabeled only)'),self)
-        add_task.setObjectName('stageAgentTask')
-        add_task.triggered.connect(lambda:agent.stage_selection(paths))
+        add_task=QAction(agent.tr_ui('New agent task'),self)
+        add_task.setObjectName('newAgentTask')
+        add_task.triggered.connect(lambda:agent.managed.show_create(paths))
         self.fileListContextMenu.addAction(add_task)
-        add_rework=QAction(agent.tr_ui('Stage for rework (existing labels)'),self)
-        add_rework.setObjectName('stageAgentRework')
-        add_rework.triggered.connect(lambda:agent.stage_selection(paths,rework=True))
-        self.fileListContextMenu.addAction(add_rework)
         self.actions.flagImage.setText(
             u'取消待确认标记' if self.fileModel.isFlagged(index)
             else u'标记该图（待确认）')
@@ -1780,7 +1764,7 @@ class MainWindow(QMainWindow, WindowMixin):
                 self.fileListContextMenu.removeAction(self.actions.deleteImage)
             self.fileListContextMenu.exec_(QCursor.pos())
         finally:
-            for item in [add_task,add_rework]+batch_actions:
+            for item in [add_task]+batch_actions:
                 self.fileListContextMenu.removeAction(item)
                 item.deleteLater()
             if not single:
@@ -1918,6 +1902,8 @@ class MainWindow(QMainWindow, WindowMixin):
                 existingLabels.append(label)
 
         if hasattr(self, 'agentSession') and self.agentSession.queue:
+            if not self.agentSession.managed.close_reviews():
+                return False
             self.agentSession.stop()
         self.classFilePath = absolute
         self.classFileHistory = ClassFileDialog.normalizeHistory(
@@ -2416,6 +2402,11 @@ class MainWindow(QMainWindow, WindowMixin):
         self.updateLabelStatistics()
 
     def saveLabels(self, annotationFilePath):
+        if (hasattr(self, 'agentSession') and
+                self.agentSession.managed.locked(self.filePath,os.path.splitext(annotationFilePath)[0])):
+            self.status(self.agentSession.tr_ui('An image or its annotation is already reserved by another task.'))
+            return False
+
         def format_shape(s):
             return dict(label=s.label,
                         line_color=s.line_color.getRgb(),
@@ -2876,12 +2867,47 @@ class MainWindow(QMainWindow, WindowMixin):
         return False
 
     def resizeEvent(self, event):
+        super(MainWindow, self).resizeEvent(event)
         if getattr(self, 'canvas', None) and not self.image.isNull()\
            and self.zoomMode != self.MANUAL_ZOOM:
             self.adjustScale()
-        super(MainWindow, self).resizeEvent(event)
         if hasattr(self, 'editTools'):
             self.scheduleToolbarLayout()
+        if hasattr(self, 'dockControlRow'):
+            self.updateDockControlDensity()
+
+    def refreshDisplayLayout(self):
+        self.updateDockViewMinimums()
+        self.updateDockControlDensity()
+        self.updateToolbarLayout()
+        # Refit only automatic zoom modes, once the queued layout is applied.
+        QTimer.singleShot(0, self.refitDisplayCanvas)
+
+    def updateDockViewMinimums(self):
+        # Two stacked docks must fit inside a 1080p display at 200% too.
+        # Their lists are scrollable, so the default view minimum (several
+        # blank rows each) is unnecessary; keep the header and one readable row.
+        labels = self.labelList
+        files = self.fileListView
+        labels.setMinimumHeight(labels.header().sizeHint().height()
+                                + labels.fontMetrics().height() + 8 + 2 * labels.frameWidth())
+        files.setMinimumHeight(files.fontMetrics().height() + 8 + 2 * files.frameWidth())
+
+    def updateDockControlDensity(self):
+        row = getattr(self, 'dockControlRow', None)
+        if row is None:
+            return
+        handle = self.windowHandle()
+        screen = handle.screen() if handle is not None else QGuiApplication.primaryScreen()
+        client_limit = min(self.height(), screen.availableGeometry().height()
+                           if screen is not None else self.height())
+        row.setCompact(client_limit <= 550)
+
+    def refitDisplayCanvas(self):
+        if self.isVisible() and not self.isMinimized() and self.scrollArea.isVisible():
+            if self.zoomMode != self.MANUAL_ZOOM:
+                self.adjustScale()
+            self.canvas.update()
 
     def paintCanvas(self):
         if self.image.isNull():
@@ -3454,7 +3480,7 @@ class MainWindow(QMainWindow, WindowMixin):
                 not self.mayContinue()):
             event.ignore()
             return
-        if not self.agentSession.monitor.closeReview():
+        if not self.agentSession.monitor.closeReview() or not self.agentSession.managed.close_reviews():
             event.ignore()
             return
         self.updateController.stop()
@@ -3604,6 +3630,8 @@ class MainWindow(QMainWindow, WindowMixin):
             return False
         if (annotationFormat != self.annotationFormat and hasattr(self, 'agentSession')
                 and self.agentSession.queue):
+            if not self.agentSession.managed.close_reviews():
+                return False
             self.agentSession.stop()
         self.annotationFormat = annotationFormat
         if hasattr(self, 'annotationFormatActions'):
@@ -4016,6 +4044,8 @@ class MainWindow(QMainWindow, WindowMixin):
             return
 
         if self.agentSession.queue:
+            if not self.agentSession.managed.close_reviews():
+                return
             self.agentSession.stop()
         self.defaultSaveDir = os.path.abspath(dirpath)
         if self.dirname:
@@ -4100,10 +4130,13 @@ class MainWindow(QMainWindow, WindowMixin):
             self.status(translateUi('No supported images were found in this folder.',
                                     self.languageManager.language))
             return
+        if self.agentSession.queue:
+            if not self.agentSession.managed.close_reviews():
+                self.uniqueImageStems = previousStems
+                return
+            self.agentSession.stop()
         self.resetState()
         self.setClean()
-        if self.agentSession.queue:
-            self.agentSession.stop()
         self.lastOpenDir = dirpath
         self.dirname = dirpath
         if dirpath in self.recentImageDirs:
@@ -4229,6 +4262,8 @@ class MainWindow(QMainWindow, WindowMixin):
             if isinstance(filename, (tuple, list)):
                 filename = filename[0]
             if self.agentSession.queue:
+                if not self.agentSession.managed.close_reviews():
+                    return
                 self.agentSession.stop()
             self.loadFile(filename)
 
@@ -4393,7 +4428,8 @@ class MainWindow(QMainWindow, WindowMixin):
         for image in paths:
             for label in self.annotationSidecarPathsForImage(image):
                 key=normalized(label)
-                if os.path.islink(label) or key in presets:
+                if (os.path.islink(label) or key in presets or
+                        self.agentSession.managed.locked(base=os.path.splitext(label)[0])):
                     protected.add(label)
                 else:
                     path=candidate_paths.setdefault(key,label)
@@ -4535,6 +4571,8 @@ class MainWindow(QMainWindow, WindowMixin):
             savedFileName = os.path.splitext(imgFileName)[0]
             savedPath = os.path.join(imgFileDir, savedFileName)
         savedPath = self.annotationPathWithExtension(savedPath)
+        if self.agentSession.managed.locked(self.filePath,os.path.splitext(savedPath)[0]):
+            return False
         if os.path.exists(savedPath):
             os.remove(savedPath)
             index = self.currentImageFileModelIndex()
@@ -4878,9 +4916,7 @@ def get_main_app(argv=[]):
     Standard boilerplate Qt application code.
     Do everything but app.exec_() -- so that we can test the application in one thread
     """
-    if QApplication.instance() is None:
-        QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
-        QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    configure_application_display()
     app = QApplication(argv)
     
     app.setApplicationName(__appname__)

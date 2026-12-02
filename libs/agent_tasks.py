@@ -220,7 +220,7 @@ class AgentQueue:
         if not isinstance(allowed,list) or not allowed or any(c not in classes for c in allowed):
             raise ValueError('Allowed classes must exactly match project classes')
 
-    def create(self, entries, rules, allowed, source_job=None, guards=None):
+    def create(self, entries, rules, allowed, source_job=None, guards=None, *, before_commit=None):
         self.validate_task(entries, rules, allowed)
         job = uuid.uuid4().hex
         with self.db:
@@ -234,6 +234,8 @@ class AgentQueue:
                 self.db.executemany('INSERT INTO rework_frame VALUES(?,?,?,?)',
                                     ((job, i, *guard) for i, guard in enumerate(guards)
                                      if guard is not None))
+            if before_commit is not None:
+                before_commit(job)
         return job
 
     def job(self, job):

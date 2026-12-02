@@ -1,0 +1,838 @@
+"""Embedded task pages; the task manager decides how to handle close requests."""
+from collections import Counter
+from os.path import basename
+
+from PyQt5.QtCore import QSize, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QIcon, QPainter, QPixmap
+from PyQt5.QtWidgets import (
+    QAbstractScrollArea, QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
+    QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSizePolicy,
+    QSplitter, QStackedWidget, QTabBar, QToolButton, QVBoxLayout, QWidget,
+)
+
+from .agent_review import AgentReviewEditor
+from .agent_image_picker import TaskImagePicker
+from .agent_window import AgentPreview, format_duration
+from .lib import generateColorByText, newIcon
+
+
+TASK_TYPE = {'annotation': 'Annotate images', 'rework': 'Edit existing labels'}
+TASK_STATE = {
+    'queued': 'Waiting to be claimed', 'running': 'Agent task in progress',
+    'stopped': 'Task stopped', 'paused': 'Task paused', 'complete': 'Task complete',
+}
+OPEN_TASK_STATES = frozenset(('queued', 'running', 'paused'))
+FRAME_STATE = {
+    'annotated': 'Saved', 'empty': 'Empty annotation', 'review': 'Needs review',
+    'skipped': 'Skipped',
+}
+
+
+WORKSPACE_STYLE = """
+QWidget#agentTabStrip { background: #e9ebee; border-bottom: 1px solid #aab2bb; }
+QTabBar#agentTaskTabs::tab {
+  color: #39434e; background: #e9ebee; border-right: 1px solid #c8cdd3;
+  border-top: 2px solid #e9ebee; padding: 2px 8px; min-height: 22px;
+}
+QTabBar#agentTaskTabs::tab:hover { background: #f2f4f7; }
+QTabBar#agentTaskTabs::tab:selected {
+  color: #153b61; background: #ffffff; border-top: 2px solid #3679b4;
+}
+QToolButton#agentTabClose, QToolButton#agentTabCommand {
+  color: #263a4f; border: 1px solid transparent; border-radius: 2px;
+  background: transparent; padding: 2px 5px;
+}
+QToolButton#agentTabClose { padding: 0; }
+QToolButton#agentTabClose:hover, QToolButton#agentTabClose:focus,
+QToolButton#agentTabCommand:hover, QToolButton#agentTabCommand:focus {
+  background: #dcebf8; border-color: #8caacc;
+}
+QWidget#embeddedTaskPage { background: #f7f8fa; }
+QWidget#taskHeader { background: #f7f8fa; border-bottom: 1px solid #cdd2d8; }
+QLabel#taskDockHeader { background: #e5e8ec; color: #344254; padding: 4px; }
+QLabel#taskStatusBadge { color: #456079; padding: 2px 5px; }
+QLabel#taskStatusBadge[state="running"] { background: #e7f1fc; color: #225588; }
+QLabel#taskStatusBadge[state="queued"] { background: #f8efdc; color: #674a12; }
+QLabel#taskStatusBadge[state="complete"] { background: #e7f3eb; color: #2a5644; }
+QLabel#taskStatusBadge[state="stopped"], QLabel#taskStatusBadge[state="paused"] {
+  background: #f5eae1; color: #674932;
+}
+QListWidget#taskFiles, QListWidget#taskLabels { background: #fbfcfd; border: 1px solid #d1d6dc; }
+QListWidget#taskFiles::item, QListWidget#taskLabels::item { padding: 3px 5px; }
+QListWidget#taskFiles::item:selected { background: #dbeaf8; color: #193650; }
+QLabel#createTaskDescription { color: #516075; }
+"""
+
+
+def plain_label(text=''):
+    label = QLabel(text)
+    label.setTextFormat(Qt.PlainText)
+    return label
+
+
+def task_picker_hint(tr):
+    hint = plain_label(tr('Click to check or uncheck · Drag to select · Shift: select a range'))
+    hint.setWordWrap(True)
+    return hint
+
+
+class TaskTabWorkspace(QWidget):
+    newRequested = pyqtSignal()
+    menuRequested = pyqtSignal()
+    opened = pyqtSignal(str)
+    closeRequested = pyqtSignal(str)
+    clearStoppedRequested = pyqtSignal()
+    closed = pyqtSignal(str)
+    activeChanged = pyqtSignal(str)
+
+    def __init__(self, window, main_workspace, docks, tr):
+        # A QMainWindow owns its current central widget: take it rather than
+        # replacing it in place (which schedules deletion of the main canvas).
+        if window.centralWidget() is main_workspace:
+            window.takeCentralWidget()
+        super().__init__(window)
+        self.tr_ui = tr
+        self.main_workspace = main_workspace
+        self._docks = tuple(docks)
+        self._dock_visibility = ()
+        self._dock_sizes = ()
+        self._active_task = ''
+        self._pages = {}
+        self._menu_entries = []
+        self.setStyleSheet(WORKSPACE_STYLE)
+        self.tabbar = QTabBar()
+        self.tabbar.setObjectName('agentTaskTabs')
+        self.tabbar.setDrawBase(False)
+        self.tabbar.setExpanding(False)
+        self.tabbar.setElideMode(Qt.ElideRight)
+        self.tabbar.setUsesScrollButtons(True)
+        self.tabbar.addTab('')
+        self.tabbar.setTabData(0, '')
+        self.tabbar.currentChanged.connect(self._apply_selection)
+        self.tabbar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.new_button = QToolButton()
+        self.new_button.setObjectName('agentTabCommand')
+        self.new_button.setIcon(newIcon('plus.svg'))
+        self.new_button.setIconSize(QSize(13, 13))
+        self.new_button.setFixedSize(26, 24)
+        self.new_button.clicked.connect(self.newRequested)
+        self.task_menu_button = QToolButton()
+        self.task_menu_button.setObjectName('agentTabCommand')
+        self.task_menu_button.setPopupMode(QToolButton.InstantPopup)
+        self.task_menu = QMenu(self.task_menu_button)
+        self.task_menu_button.setMenu(self.task_menu)
+        self.task_menu.aboutToShow.connect(self._update_menu)
+        head = QWidget()
+        head.setObjectName('agentTabStrip')
+        tools = QHBoxLayout(head)
+        tools.setContentsMargins(0, 0, 5, 0)
+        tools.setSpacing(4)
+        tools.addWidget(self.tabbar, 1)
+        tools.addWidget(self.new_button)
+        tools.addWidget(self.task_menu_button)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(main_workspace)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(head)
+        layout.addWidget(self.stack, 1)
+        self.translate()
+        self.setTaskMenu([])
+
+    @property
+    def activeTask(self):
+        return self._active_task
+
+    def translate(self):
+        self.tabbar.setTabText(0, self.tr_ui('Main workspace'))
+        text = self.tr_ui('New agent task')
+        self.new_button.setToolTip(text)
+        self.new_button.setAccessibleName(text)
+        self._update_menu_title()
+        for index in range(1, self.tabbar.count()):
+            button = self.tabbar.tabButton(index, QTabBar.RightSide)
+            if button:
+                self._set_close_name(index, button)
+
+    def _set_close_name(self, index, button):
+        text = self.tr_ui('Close and delete task: {task}').format(task=self.tabbar.tabToolTip(index))
+        button.setToolTip(text)
+        button.setAccessibleName(text)
+
+    def _index(self, task_id):
+        return next((i for i in range(1, self.tabbar.count())
+                     if self.tabbar.tabData(i) == task_id), -1)
+
+    def _apply_selection(self, index):
+        task_id = self.tabbar.tabData(index) if index > 0 else ''
+        if task_id and task_id not in self._pages:
+            # Restored headers are cheap; only opening one builds its file list
+            # and reads a preview. Do not switch the main view if it no longer exists.
+            self.opened.emit(task_id)
+            if task_id not in self._pages and self.tabbar.currentIndex() == index:
+                self.tabbar.setCurrentIndex(max(0, self._index(self._active_task)))
+            return
+        if not self._active_task and task_id:
+            self._dock_visibility = tuple(not dock.isHidden() for dock in self._docks)
+            self._dock_sizes = tuple(dock.size() for dock in self._docks)
+            for dock in self._docks:
+                dock.hide()
+        elif self._active_task and not task_id:
+            for dock, was_visible in zip(self._docks, self._dock_visibility):
+                dock.setVisible(was_visible)
+            attached = [(dock, size) for dock, size in zip(self._docks, self._dock_sizes)
+                        if not dock.isHidden() and not dock.isFloating()]
+            if attached:
+                docks, sizes = zip(*attached)
+                self.window().resizeDocks(docks, [size.width() for size in sizes], Qt.Horizontal)
+                self.window().resizeDocks(docks, [size.height() for size in sizes], Qt.Vertical)
+            self._dock_visibility = ()
+            self._dock_sizes = ()
+        self.stack.setCurrentWidget(self._pages.get(task_id, self.main_workspace))
+        if self._active_task != task_id:
+            self._active_task = task_id
+            self.activeChanged.emit(task_id)
+
+    def addTaskTab(self, task_id, title):
+        index = self._index(task_id)
+        if index < 0:
+            index = self.tabbar.addTab('')
+            self.tabbar.setTabData(index, task_id)
+            button = QToolButton(self.tabbar)
+            button.setObjectName('agentTabClose')
+            button.setIcon(newIcon('close-hover.svg'))
+            button.setIconSize(QSize(10, 10))
+            button.setFixedSize(22, 22)
+            button.setFocusPolicy(Qt.StrongFocus)
+            button.clicked.connect(lambda _checked=False: self.closeRequested.emit(task_id))
+            self.tabbar.setTabButton(index, QTabBar.RightSide, button)
+        self.tabbar.setTabText(index, title.replace('&', '&&'))
+        self.tabbar.setTabToolTip(index, title)
+        self._set_close_name(index, self.tabbar.tabButton(index, QTabBar.RightSide))
+        return index
+
+    def showTask(self, task_id, title, page, activate=True):
+        if task_id not in self._pages:
+            self._pages[task_id] = page
+            self.stack.addWidget(page)
+        elif page is not self._pages[task_id]:
+            raise ValueError('Task already has a different tab page')
+        index = self.addTaskTab(task_id, title)
+        if activate:
+            if self.tabbar.currentIndex() == index:
+                self._apply_selection(index)
+            else:
+                self.tabbar.setCurrentIndex(index)
+
+    def hideTask(self, task_id):
+        index = self._index(task_id)
+        if index < 0:
+            return
+        if self._active_task == task_id:
+            self.showMain()
+        self.tabbar.removeTab(index)
+        self.closed.emit(task_id)
+
+    def removeTask(self, task_id):
+        self.hideTask(task_id)
+        page = self._pages.pop(task_id, None)
+        if page is not None:
+            self.stack.removeWidget(page)
+            page.deleteLater()
+        return page
+
+    def showMain(self):
+        self.tabbar.setCurrentIndex(0)
+
+    def clearTasks(self):
+        self.showMain()
+        while self.tabbar.count() > 1:
+            self.tabbar.removeTab(self.tabbar.count() - 1)
+        for page in self._pages.values():
+            self.stack.removeWidget(page)
+            page.deleteLater()
+        self._pages.clear()
+        self.setTaskMenu([])
+
+    def setTaskMenu(self, entries):
+        self._menu_entries = list(entries)
+        self._update_menu_title()
+
+    def _update_menu_title(self):
+        count = sum(entry['state'] in OPEN_TASK_STATES for entry in self._menu_entries)
+        title = self.tr_ui('Task list')
+        self.task_menu_button.setText(f'{title} ({count})' if count else title)
+
+    def _update_menu(self):
+        self.menuRequested.emit()
+        self.task_menu.clear()
+        if not self._menu_entries:
+            self.task_menu.addAction(self.tr_ui('No saved tasks for this project')).setEnabled(False)
+            return
+        for entry in sorted(self._menu_entries, key=lambda item: item['state'] not in OPEN_TASK_STATES):
+            task_id = entry['task_id']
+            kind = self.tr_ui(TASK_TYPE.get(entry.get('kind'), 'Agent task'))
+            state = self.tr_ui(TASK_STATE.get(entry.get('state'), 'Agent task'))
+            name = entry['name'].replace('&', '&&')
+            text = f'{name}  ·  {kind}  ·  {state}'
+            if entry.get('other_context'):
+                text += '  ·  ' + self.tr_ui('Different project settings')
+            action = self.task_menu.addAction(text)
+            if entry.get('other_context'):
+                action.setEnabled(False)
+            else:
+                action.triggered.connect(lambda _checked=False, key=task_id: self.opened.emit(key))
+        if any(entry['state'] == 'stopped' and not entry.get('other_context')
+               for entry in self._menu_entries):
+            self.task_menu.addSeparator()
+            self.task_menu.addAction(self.tr_ui('Delete stopped tasks…'),
+                                     lambda _checked=False: self.clearStoppedRequested.emit())
+
+
+class _TaskPreview(AgentPreview):
+    labelsChanged = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.empty_text = ''
+
+    def paintEvent(self, event):
+        if self.image is not None:
+            super().paintEvent(event)
+            return
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor('#e9ebee'))
+        painter.setPen(QColor('#536477'))
+        painter.drawText(self.rect().adjusted(15, 10, -15, -10),
+                         Qt.AlignCenter | Qt.TextWordWrap, self.empty_text)
+
+    def clearBoxes(self):
+        super().clearBoxes()
+        self.labelsChanged.emit()
+
+    def showBox(self, slot, label, points):
+        count = super().showBox(slot, label, points)
+        self.labelsChanged.emit()
+        return count
+
+
+class _TaskReviewEditor(AgentReviewEditor):
+    labelsChanged = pyqtSignal()
+
+    def update_controls(self):
+        super().update_controls()
+        self.labelsChanged.emit()
+
+
+class TaskTabPage(QWidget):
+    reviewRequested = pyqtSignal(int)
+    browseRequested = pyqtSignal(int, bool)
+    reviewClosed = pyqtSignal()
+    stopRequested = pyqtSignal()
+    reopenRequested = pyqtSignal()
+    appendRequested = pyqtSignal()
+    REVIEWABLE_STATES = frozenset(('annotated', 'empty', 'review'))
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName('embeddedTaskPage')
+        self.tr_ui = lambda key: key
+        self._paths = []
+        self._review_row = None
+        self._browse_row = None
+        self._browse_pinned = False
+        self._active_row = None
+        self._status_meta = {}
+        self._status_summary = {}
+        self._timing_values = (0, None)
+        self._label_signature = None
+        self._translated_frame_text = None
+        self.title = plain_label()
+        self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.title.setMinimumWidth(120)
+        self.title.setWordWrap(True)
+        self.badge = plain_label()
+        self.badge.setObjectName('taskStatusBadge')
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
+        self.progress.setMaximumWidth(135)
+        self.progress.setMinimumWidth(45)
+        self.progress.setFixedHeight(8)
+        self.stop = QPushButton()
+        self.stop.setAutoDefault(False)
+        self.stop.clicked.connect(self.stopRequested)
+        self.reopen = QPushButton()
+        self.reopen.setAutoDefault(False)
+        self.reopen.clicked.connect(self.reopenRequested)
+        self.append_button = QPushButton()
+        self.append_button.setAutoDefault(False)
+        self.append_button.clicked.connect(self.appendRequested)
+        header = QWidget()
+        header.setObjectName('taskHeader')
+        controls = QHBoxLayout(header)
+        controls.setContentsMargins(8, 4, 8, 4)
+        controls.addWidget(self.title, 1)
+        controls.addWidget(self.badge)
+        controls.addWidget(self.progress)
+        controls.addWidget(self.append_button)
+        controls.addWidget(self.stop)
+        controls.addWidget(self.reopen)
+        self.preview = _TaskPreview()
+        self.browser = QWidget()
+        self.browse = _TaskPreview()
+        self.browse_title = plain_label()
+        self.browse_title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.browse_title.setWordWrap(True)
+        self.browse_live = QPushButton()
+        self.browse_live.setAutoDefault(False)
+        self.browse_live.clicked.connect(self.closeReview)
+        browse_controls = QHBoxLayout()
+        browse_controls.addWidget(self.browse_title, 1)
+        browse_controls.addWidget(self.browse_live)
+        browse_layout = QVBoxLayout(self.browser)
+        browse_layout.setContentsMargins(0, 0, 0, 0)
+        browse_layout.addLayout(browse_controls)
+        browse_layout.addWidget(self.browse, 1)
+        self.review = _TaskReviewEditor()
+        self.review.returnToLive.connect(self.closeReview)
+        self.views = QStackedWidget()
+        self.views.addWidget(self.preview)
+        self.views.addWidget(self.browser)
+        self.views.addWidget(self.review)
+        self.review_hint = plain_label()
+        self.review_hint.setWordWrap(True)
+        self.review_hint.hide()
+        self.files = QListWidget()
+        self.files.setObjectName('taskFiles')
+        self.files.setUniformItemSizes(True)
+        self.files.setSelectionMode(QListWidget.SingleSelection)
+        self.files.setSizeAdjustPolicy(QAbstractScrollArea.AdjustIgnored)
+        self.files.setTextElideMode(Qt.ElideMiddle)
+        self.files.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.files.itemClicked.connect(self.requestReview)
+        self.files.itemActivated.connect(self.requestReview)
+        self.labels = QListWidget()
+        self.labels.setObjectName('taskLabels')
+        self.labels.setUniformItemSizes(True)
+        self.labels.setSelectionMode(QListWidget.NoSelection)
+        self.labels.setTextElideMode(Qt.ElideRight)
+        self.labels.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.label_heading = plain_label()
+        self.file_heading = plain_label()
+        self.stat_heading = plain_label()
+        for heading in (self.label_heading, self.stat_heading, self.file_heading):
+            heading.setObjectName('taskDockHeader')
+        self.timing = plain_label()
+        self.timing.setWordWrap(True)
+        self.stats = plain_label()
+        self.stats.setWordWrap(True)
+        sidebar = QWidget()
+        sidebar.setMinimumWidth(155)
+        panel = QVBoxLayout(sidebar)
+        panel.setContentsMargins(3, 0, 3, 0)
+        panel.setSpacing(3)
+        panel.addWidget(self.label_heading)
+        panel.addWidget(self.labels, 5)
+        panel.addWidget(self.stat_heading)
+        panel.addWidget(self.stats)
+        panel.addWidget(self.timing)
+        panel.addWidget(self.file_heading)
+        panel.addWidget(self.files, 4)
+        split = QSplitter(Qt.Horizontal)
+        split.setChildrenCollapsible(False)
+        split.addWidget(self.views)
+        split.addWidget(sidebar)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 1)
+        split.setSizes([760, 240])
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        layout.addWidget(header)
+        layout.addWidget(self.review_hint)
+        layout.addWidget(split, 1)
+        self.preview.labelsChanged.connect(self._update_labels)
+        self.browse.labelsChanged.connect(self._update_labels)
+        self.review.labelsChanged.connect(self._update_labels)
+        self.views.currentChanged.connect(self._update_labels)
+
+    def _update_labels(self, *_):
+        # Review may be open while the agent produces a new live preview.
+        if self.views.currentWidget() is self.review:
+            counts = Counter(shape.label for shape in self.review.canvas.shapes)
+        else:
+            source = self.browse if self.views.currentWidget() is self.browser else self.preview
+            counts = Counter(label for label, _ in source.boxes.values())
+        empty_text = self.tr_ui('No boxes to preview yet') if not counts else None
+        signature = (tuple(counts.items()), empty_text)
+        if signature == self._label_signature:
+            return
+        self._label_signature = signature
+        self.labels.clear()
+        if empty_text is not None:
+            item = QListWidgetItem(empty_text, self.labels)
+            item.setForeground(QColor('#626c78'))
+        for label, count in counts.items():
+            item = QListWidgetItem(f'{label} ({count})', self.labels)
+            item.setToolTip(label)
+            swatch = QPixmap(10, 10)
+            swatch.fill(generateColorByText(label))
+            item.setIcon(QIcon(swatch))
+
+    def setFiles(self, relative_paths):
+        names = list(relative_paths)
+        if names == self._paths:
+            return
+        self._paths = []
+        self.files.clear()
+        self.appendFiles(names)
+        self._active_row = None
+        self.preview.setImage()
+
+    def appendFiles(self, relative_paths):
+        names = list(relative_paths)
+        start = len(self._paths)
+        self._paths.extend(names)
+        self.files.addItems(names)
+        for row in range(start, len(self._paths)):
+            self._paint_frame(row, self.files.item(row), 'pending', self.tr_ui)
+
+    def updateRows(self, frames, active_seq, tr):
+        old_row = self._active_row
+        if old_row is not None and old_row != active_seq:
+            old_item = self.files.item(old_row)
+            if old_item is not None and old_item.data(Qt.UserRole) not in FRAME_STATE:
+                self._paint_frame(old_row, old_item, old_item.data(Qt.UserRole), tr)
+        for frame in frames:
+            row = frame['seq']
+            item = self.files.item(row)
+            if item is not None:
+                self._paint_frame(row, item, frame['state'], tr)
+        self._active_row = active_seq
+        item = self.files.item(active_seq) if active_seq is not None else None
+        self.browse_live.setVisible(item is not None and self.preview.image is not None)
+        if item is not None:
+            item.setText('▶ ' + self._paths[active_seq])
+            item.setBackground(QColor('#e7f1fc'))
+            if self._browse_row is not None and not self._browse_pinned:
+                self.closeReview()
+        if self.views.currentWidget() is self.preview and old_row != active_seq:
+            self._select_displayed_row()
+            if item is not None:
+                self.review_hint.hide()
+                self.files.scrollToItem(item, QListWidget.PositionAtCenter)
+
+    def _paint_frame(self, row, item, state, tr):
+        status = FRAME_STATE.get(state)
+        item.setText((tr(status) + ' · ' if status else '') + self._paths[row])
+        item.setData(Qt.UserRole, state)
+        color = {'annotated': '#eaf3ed', 'empty': '#edf2f0', 'review': '#fae8e7'}.get(state)
+        item.setBackground(QColor(color or '#fbfcfd'))
+        if state in self.REVIEWABLE_STATES:
+            item.setToolTip(self._paths[row] + '\n' + tr('Open in task window to review'))
+        else:
+            item.setToolTip(self._paths[row])
+
+    def requestReview(self, item):
+        row = self.files.row(item)
+        if row == self._active_row and self.preview.image is not None:
+            self.closeReview()
+        elif item.data(Qt.UserRole) in self.REVIEWABLE_STATES:
+            self.reviewRequested.emit(row)
+        else:
+            self.browseRequested.emit(row, True)
+        self._select_displayed_row()
+
+    def _select_displayed_row(self):
+        row = self._review_row if self._review_row is not None else self._browse_row
+        row = self._active_row if row is None else row
+        self.files.setCurrentRow(row if row is not None else -1)
+
+    def openDefaultPreview(self):
+        if (self._paths and self._review_row is None and self._browse_row is None
+                and self._active_row is None and self.review_hint.isHidden()):
+            self.browseRequested.emit(0, False)
+
+    def showReadOnly(self, row, image, boxes=(), size=None, *, pin=True):
+        self.review_hint.hide()
+        had_editor = self.review.doc is not None
+        if had_editor:
+            self.review.clear()
+            self._review_row = None
+        self._browse_row = row
+        self._browse_pinned = pin
+        self.browse_title.setText(self._paths[row])
+        self.browse.setImage(image, size or (image.width(), image.height()))
+        self.browse.boxes.update(enumerate(boxes, 1))
+        self.browse.update()
+        self.browse_live.setVisible(self._active_row is not None and self.preview.image is not None)
+        self.views.setCurrentWidget(self.browser)
+        self._select_displayed_row()
+        self._update_labels()
+        if had_editor:
+            self.reviewClosed.emit()
+
+    def showReview(self, row, doc, classes, shortcuts):
+        self.review_hint.hide()
+        self._browse_row = None
+        self._browse_pinned = False
+        self.browse.setImage()
+        self._review_row = row
+        self.views.setCurrentWidget(self.review)
+        self.review.set_document(doc, self._paths[row], classes, shortcuts)
+        self._select_displayed_row()
+        self._update_labels()
+
+    def closeReview(self):
+        had_editor = self.review.doc is not None
+        if had_editor and not self.review.can_leave():
+            return False
+        if not had_editor and self._browse_row is None:
+            return True
+        self.views.setCurrentWidget(self.preview)
+        if had_editor:
+            self.review.clear()
+        self.browse.setImage()
+        self.review_hint.hide()
+        self._review_row = None
+        self._browse_row = None
+        self._browse_pinned = False
+        self._select_displayed_row()
+        if self._active_row is not None:
+            self.files.scrollToItem(self.files.item(self._active_row), QListWidget.PositionAtCenter)
+        if had_editor:
+            self.reviewClosed.emit()
+        return True
+
+    def setTiming(self, elapsed, average, tr):
+        self._timing_values = elapsed, average
+        text = tr('Total elapsed: {time}').format(time=format_duration(elapsed))
+        avg = tr('Average per box: {time}').format(
+            time=format_duration(average, tenths=True) if average is not None else '—')
+        self.timing.setText(text + '\n' + avg)
+
+    def setStatus(self, metadata, summary, tr):
+        self.tr_ui = tr
+        self._status_meta = dict(metadata)
+        self._status_summary = dict(summary)
+        state = metadata['state']
+        total = summary.get('total', len(self._paths))
+        done = total - summary.get('remaining', total)
+        kind = tr(TASK_TYPE.get(metadata.get('kind'), 'Agent task'))
+        worker = metadata.get('worker') or metadata.get('worker_name')
+        title = [kind, f'{done}/{total}']
+        if worker:
+            title.append(str(worker))
+        self.title.setText('  ·  '.join(title))
+        self.badge.setText(tr(TASK_STATE.get(state, 'Agent task')))
+        self.preview.empty_text = self.badge.text()
+        if self.preview.image is None:
+            self.preview.update()
+        if self.badge.property('state') != state:
+            self.badge.setProperty('state', state)
+            self.badge.style().unpolish(self.badge)
+            self.badge.style().polish(self.badge)
+        self.progress.setRange(0, max(total, 1))
+        self.progress.setValue(max(0, done))
+        self.stop.setText(tr('Stop this task'))
+        self.stop.setEnabled(state in ('queued', 'running', 'paused'))
+        self.append_button.setText(tr('Add images'))
+        self.append_button.setEnabled(state in ('queued', 'running', 'paused'))
+        self.browse_live.setText(tr('Back to live preview'))
+        self.reopen.setText(tr('Make available to claim'))
+        self.reopen.setVisible(state in ('stopped', 'paused') and done < total)
+        self.label_heading.setText(tr('Box Labels'))
+        self.file_heading.setText(tr('Task files'))
+        self.stat_heading.setText(tr('Label Statistics'))
+        self.stats.setText(tr('Images processed: {done}/{total}').format(done=done, total=total))
+        self.review.translate(tr)
+        self._update_labels()
+
+    def translate(self, tr):
+        self._label_signature = None
+        if self._status_meta:
+            self.setStatus(self._status_meta, self._status_summary, tr)
+        self.setTiming(*self._timing_values, tr)
+        known_text = tuple(tr(key) for key in FRAME_STATE.values())
+        if self._translated_frame_text != known_text:
+            self._translated_frame_text = known_text
+            for row in range(self.files.count()):
+                item = self.files.item(row)
+                state = item.data(Qt.UserRole)
+                if state in FRAME_STATE:
+                    self._paint_frame(row, item, state, tr)
+
+
+class CreateAgentTaskDialog(QDialog):
+    def __init__(self, parent, tr, name, paths, *, disabled_by_mode,
+                 selected_paths=(), focus_path=None, transferable_by_mode=None):
+        super().__init__(parent)
+        self.tr_ui = tr
+        self.paths = tuple(dict.fromkeys(paths))
+        self.disabled_by_mode = disabled_by_mode
+        self.initial_selection = tuple(dict.fromkeys(selected_paths))
+        from_file_list = set(self.initial_selection)
+        self.transferable = {
+            kind: {path: metadata for path, metadata in (transferable_by_mode or {}).get(kind, {}).items()
+                   if path in from_file_list and path in disabled_by_mode[kind]}
+            for kind in ('annotation', 'rework')
+        }
+        self.setWindowTitle(tr('New agent task'))
+        self.resize(555, 480)
+        self.name = QLineEdit(name)
+        self.name.setMaxLength(80)
+        self.instructions = QPlainTextEdit()
+        self.instructions.setPlaceholderText(tr('Optional instructions for the agent'))
+        self.instructions.setMaximumHeight(76)
+        self.instructions.textChanged.connect(self._validate)
+        self.name.textChanged.connect(self._validate)
+        self.rework = QRadioButton(tr(TASK_TYPE['rework']))
+        self.annotation = QRadioButton(tr(TASK_TYPE['annotation']))
+        self.group = QButtonGroup(self)
+        self.group.addButton(self.annotation)
+        self.group.addButton(self.rework)
+        initially_checked = self.initial_selection
+        annotation_disabled = disabled_by_mode['annotation']
+        rework_disabled = disabled_by_mode['rework']
+        focus_selected = focus_path in initially_checked
+        rework_first = ((focus_selected and focus_path in annotation_disabled and focus_path not in rework_disabled)
+                        or (not any(p not in annotation_disabled for p in initially_checked)
+                            and (any(p not in rework_disabled for p in initially_checked)
+                                 or (len(annotation_disabled) == len(self.paths)
+                                     and len(rework_disabled) < len(self.paths)))))
+        self.rework.setChecked(rework_first)
+        self.annotation.setChecked(not rework_first)
+        self.picker = TaskImagePicker(self.paths, initially_checked,
+                                      disabled_reasons=disabled_by_mode[self.kind],
+                                      focus_path=focus_path, tr=tr, parent=self)
+        self.picker.selectionChanged.connect(self._validate)
+        self.rework.toggled.connect(self._update_mode)
+        self.description = plain_label()
+        self.description.setObjectName('createTaskDescription')
+        self.description.setWordWrap(True)
+        self.summary = plain_label()
+        self.summary.setWordWrap(True)
+        self.original_selection = plain_label()
+        self.original_selection.setWordWrap(True)
+        self.blocked_summary = plain_label()
+        self.blocked_summary.setWordWrap(True)
+        self.transfer_choice = QCheckBox()
+        self.transfer_choice.toggled.connect(self._update_selection_options)
+        self.transfer_info = plain_label()
+        self.transfer_info.setWordWrap(True)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.create_button = self.buttons.button(QDialogButtonBox.Ok)
+        self.create_button.setText(tr('Create task'))
+        self.buttons.button(QDialogButtonBox.Cancel).setText(tr('Cancel'))
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        options = QHBoxLayout()
+        options.addWidget(self.rework)
+        options.addWidget(self.annotation)
+        options.addStretch()
+        form = QFormLayout()
+        form.addRow(tr('Task name'), self.name)
+        form.addRow(tr('Task type'), options)
+        form.addRow(tr('Task instructions'), self.instructions)
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(self.description)
+        layout.addWidget(self.original_selection)
+        layout.addWidget(self.blocked_summary)
+        layout.addWidget(self.transfer_choice)
+        layout.addWidget(self.transfer_info)
+        layout.addWidget(task_picker_hint(tr))
+        layout.addWidget(self.picker, 1)
+        layout.addWidget(self.summary)
+        layout.addWidget(self.buttons)
+        self._update_mode()
+
+    @property
+    def kind(self):
+        return 'rework' if self.rework.isChecked() else 'annotation'
+
+    def _update_mode(self, *_):
+        current = self.kind
+        self.transfer_choice.blockSignals(True)
+        self.transfer_choice.setChecked(False)
+        self.transfer_choice.blockSignals(False)
+        text = ('Edit only images with labels; original labels are backed up before changes.'
+                if current == 'rework' else 'Use unlabeled images only; existing labels will not be overwritten.')
+        self.description.setText(self.tr_ui(text))
+        self._update_selection_options()
+
+    def _update_selection_options(self, *_):
+        tr = self.tr_ui
+        moves = self.transferable[self.kind]
+        reasons = dict(self.disabled_by_mode[self.kind])
+        if self.transfer_choice.isChecked():
+            for path in moves:
+                reasons.pop(path, None)
+        blocked = Counter(reasons[path] for path in self.initial_selection if path in reasons)
+        blocked_count = sum(blocked.values())
+        total = len(self.initial_selection)
+        self.original_selection.setText(tr('File List selection: {total}; {eligible} available; {blocked} unavailable.')
+                                        .format(total=total, eligible=total-blocked_count, blocked=blocked_count))
+        self.original_selection.setVisible(bool(total))
+        details = '；'.join(f'{reason} ×{count}' for reason, count in blocked.most_common(3))
+        self.blocked_summary.setText(tr('Unavailable: {details}').format(
+            details=details + (' …' if len(blocked) > 3 else '')))
+        self.blocked_summary.setVisible(bool(blocked))
+        self.transfer_choice.setText(tr('Move {count} image(s) from queued tasks to this task').format(count=len(moves)))
+        self.transfer_choice.setVisible(bool(moves))
+        task_names = tuple(dict.fromkeys(metadata['name'] for metadata in moves.values()))
+        tasks = '、'.join(task_names[:4]) + (' …' if len(task_names) > 4 else '')
+        self.transfer_info.setText(tr('Queued tasks: {tasks}. Only checked images move when you create the new task.')
+                                   .format(tasks=tasks))
+        self.transfer_info.setVisible(bool(moves))
+        self.picker.set_disabled_reasons(reasons)
+        self._validate()
+
+    def _validate(self, *_):
+        count = self.picker.checked_count()
+        self.create_button.setEnabled(bool(self.name.text().strip() and count and
+                                           len(self.instructions.toPlainText()) <= 12000))
+        self.summary.setText(self.tr_ui('Selected {count} image(s)').format(count=count))
+
+    def values(self):
+        paths = self.picker.checked_paths()
+        result = dict(name=self.name.text().strip(), kind=self.kind,
+                      instructions=self.instructions.toPlainText().strip(), paths=paths)
+        if self.transfer_choice.isChecked():
+            moves = self.transferable[self.kind]
+            transfers = {path: moves[path]['task_id'] for path in paths if path in moves}
+            if transfers:
+                result['transfers'] = transfers
+        return result
+
+
+class AddAgentTaskImagesDialog(QDialog):
+    def __init__(self, parent, tr, name, paths, disabled_reasons, *, focus_path=None):
+        super().__init__(parent)
+        self.setWindowTitle(tr('Add images to task'))
+        self.resize(555, 480)
+        self.picker = TaskImagePicker(paths, disabled_reasons=disabled_reasons,
+                                      focus_path=focus_path, tr=tr, parent=self)
+        summary = plain_label()
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        add = buttons.button(QDialogButtonBox.Ok)
+        add.setText(tr('Add images'))
+        buttons.button(QDialogButtonBox.Cancel).setText(tr('Cancel'))
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(plain_label(name))
+        layout.addWidget(task_picker_hint(tr))
+        layout.addWidget(self.picker, 1)
+        layout.addWidget(summary)
+        layout.addWidget(buttons)
+
+        def update_count():
+            count = self.picker.checked_count()
+            summary.setText(tr('Selected {count} image(s)').format(count=count))
+            add.setEnabled(count > 0)
+
+        self.picker.selectionChanged.connect(update_count)
+        update_count()

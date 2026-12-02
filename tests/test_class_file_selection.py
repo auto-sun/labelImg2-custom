@@ -104,11 +104,14 @@ class ClassFileWindowTests(unittest.TestCase):
             u'选择类别文件...',
             self.window.actions.selectClassFile.text().replace('&', ''))
         layout = self.window.dock.widget().layout()
-        self.assertGreaterEqual(
-            layout.indexOf(self.window.classFileButton), 0)
-        self.assertLess(
-            layout.indexOf(self.window.classFileButton),
-            layout.indexOf(self.window.labelList))
+        button = self.window.classFileButton
+        entry = button
+        # In the light style the three controls share a responsive row.
+        if button.parentWidget() is not self.window.dock.widget():
+            entry = button.parentWidget()
+            self.assertGreaterEqual(entry.layout().indexOf(button), 0)
+        self.assertGreaterEqual(layout.indexOf(entry), 0)
+        self.assertLess(layout.indexOf(entry), layout.indexOf(self.window.labelList))
 
     def test_dialog_previews_ids_names_and_history(self):
         dialog = ClassFileDialog(

@@ -4,6 +4,7 @@ from collections import Counter
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 import uuid
@@ -15,9 +16,11 @@ from PyQt5.QtWidgets import QAction, QApplication, QLabel, QMessageBox, QPushBut
 
 from .agent_mcp import TOOLS, endpoint
 from .agent_review import ReviewDocument
+from .agent_task_registry import TaskRegistry
 from .agent_tasks import (AgentQueue, AgentTaskClock, box_geometry, canonical, exists_label, inside,
                           project_image_name, stamp)
 from .agent_window import AgentTaskWindow
+from .managed_agent_tasks import ManagedAgentTasks
 from .window_motion import menu_rect
 from .constants import SETTING_FLAGGED_IMAGES
 from .i18n import translate
@@ -32,6 +35,7 @@ class AgentSession(QObject):
         self.server.newConnection.connect(self.accept)
         self.queue=None
         self.active=None
+        self.legacy_owner=None
         self.issued=None
         self.busy=False
         self.clients=set()
@@ -55,7 +59,7 @@ class AgentSession(QObject):
         self.monitor_action=QAction('Agent Task Window',window)
         self.monitor_action.triggered.connect(self.show_monitor)
         window.menus.settings.addAction(self.monitor_action)
-        self.monitor=AgentTaskWindow(window,self.stop_task)
+        self.monitor=AgentTaskWindow(window,self.stop_monitor_task)
         self.monitor.reviewRequested.connect(self.review_frame)
         self.monitor.reviewClosed.connect(lambda: self.sync_reservations(relocate=False))
         self.monitor.review.saved.connect(self.review_saved)
@@ -68,10 +72,11 @@ class AgentSession(QObject):
         self.monitor_button.clicked.connect(self.show_monitor)
         self.progress=QLabel()
         self.stop_button=QPushButton('Stop MCP')
-        self.stop_button.clicked.connect(self.stop)
+        self.stop_button.clicked.connect(lambda: self.toggle(False))
         for widget in (self.monitor_button,self.progress,self.stop_button):
             window.statusBar().addPermanentWidget(widget)
             widget.hide()
+        self.managed = ManagedAgentTasks(self)
 
     def tr_ui(self,text):
         return translate(text,self.w.languageManager.language)
@@ -118,6 +123,9 @@ class AgentSession(QObject):
 
     def toggle(self,on):
         if not on:
+            if not self.monitor.closeReview() or not self.managed.close_reviews():
+                self.action.setChecked(self.queue is not None)
+                return
             self.stop()
             return
         try:
@@ -132,18 +140,36 @@ class AgentSession(QObject):
             self.stop()
             QMessageBox.warning(self.w,'MCP',str(exc))
 
-    def enable(self,ctx):
+    def task_database_path(self):
         root=os.environ.get('LOCALAPPDATA') or os.path.expanduser('~/.local/share')
-        folder=os.path.join(root,'LabelImg2Custom','agent')
+        return os.path.join(root,'LabelImg2Custom','agent','tasks.sqlite3')
+
+    def enable(self,ctx):
+        db_path=self.task_database_path()
+        folder=os.path.dirname(db_path)
         os.makedirs(folder,exist_ok=True)
         self.lock=QLockFile(os.path.join(folder,'agent.lock'))
         self.lock.setStaleLockTime(0)
         if not self.lock.tryLock(0):
             raise ValueError('Another LabelImg2 window is already sharing a project.')
+        try:
+            current = self.w.filePath
+            if current:
+                image = canonical(current)
+                base = canonical(self.w.annotationBasePathForImage(current))
+                _, reservations = TaskRegistry.ui_snapshot(ctx, path=db_path)
+                if any(canonical(entry['image']) == image or canonical(entry['base']) == base
+                       for entry in reservations):
+                    self.check_reservation([current], allow_managed=True)
+        except Exception:
+            self.lock.unlock()
+            raise
         if not self.server.listen(endpoint()):
             self.lock.unlock()
             raise ValueError('Unable to open the local MCP endpoint.')
-        self.queue=AgentQueue(os.path.join(folder,'tasks.sqlite3'),ctx)
+        self.queue=AgentQueue(db_path,ctx)
+        self.managed.attach()
+        self.sync_reservations(relocate=True)
         self.action.setChecked(True)
         self.progress.setText('MCP ✓')
         self.progress.show()
@@ -153,6 +179,7 @@ class AgentSession(QObject):
         self.update_monitor('Waiting for a task')
 
     def stop(self):
+        self.managed.detach()
         self.stop_task()
         self.monitor.hide()
         self.server.close()
@@ -169,6 +196,7 @@ class AgentSession(QObject):
         self.progress.hide()
         self.stop_button.hide()
         self.monitor_button.hide()
+        self.managed.refresh_menu()
 
     def update_monitor(self,state=None,progress=None):
         if state:
@@ -188,6 +216,9 @@ class AgentSession(QObject):
         self.refresh_timing()
 
     def show_monitor(self):
+        if not (self.active or self.staged) and self.managed.refresh_menu():
+            self.managed.tabs.task_menu_button.showMenu()
+            return
         self.update_monitor()
         if not self.monitor.isVisible():
             # Capture the entry now; the QAction sender is no longer active
@@ -200,11 +231,11 @@ class AgentSession(QObject):
 
     @property
     def has_reservations(self):
-        return bool(self.staged or self.active or self.monitor.review.doc)
+        return bool(self.staged or self.active or self.monitor.review.doc or self.managed.locked_paths())
 
     def sync_reservations(self, relocate=True):
         model=self.w.fileModel
-        paths=self.claimed | set(self.staged)
+        paths=self.claimed | set(self.staged) | self.managed.locked_paths()
         review=self.monitor.review.doc
         if review is not None:
             paths.add(review.path)
@@ -228,12 +259,18 @@ class AgentSession(QObject):
             self.w.toggleActions(False)
             self.w.statFile.clear()
 
+    def stop_monitor_task(self):
+        # A review owns its own edit reservation, separate from the active
+        # agent image. Close it explicitly when the human stops the old monitor.
+        if self.monitor.closeReview():
+            self.stop_task()
+
     def stop_task(self):
         if self.active and self.queue:
             self.update_task_rows(None)
         self.pause_timing()
         had_work=bool(self.active or self.staged)
-        self.active=self.issued=None
+        self.active=self.issued=self.legacy_owner=None
         self.claimed.clear()
         self.staged.clear()
         self.staged_rework.clear()
@@ -259,6 +296,8 @@ class AgentSession(QObject):
             if (self.row_for(path) < 0 or
                     canonical(self.w.annotationBasePathForImage(path)) != canonical(frame['base'])):
                 raise ValueError('The image or label folder is no longer part of this project.')
+            if self.managed.locked(path, frame['base']):
+                raise ValueError('An image or its annotation is already reserved by another task.')
             if (self.w.filePath and
                     (canonical(self.w.filePath) == canonical(path) or
                      canonical(self.w.annotationBasePathForImage(self.w.filePath)) ==
@@ -348,12 +387,18 @@ class AgentSession(QObject):
             return
         sock.setProperty('used',True)
         try:
-            name,args=json.loads(bytes(sock.readLine()))
+            packet=json.loads(bytes(sock.readLine()))
+            if not isinstance(packet,list) or len(packet) not in (2,3):
+                raise ValueError('Invalid MCP message')
+            name,args=packet[:2]
+            owner=packet[2] if len(packet)==3 else None
+            if owner is not None and (not isinstance(owner,str) or not re.fullmatch(r'[0-9a-f]{32}',owner)):
+                raise ValueError('Invalid MCP bridge identifier')
             if self.busy:
                 raise ValueError('LabelImg2 is busy; finish the open dialog and retry')
             self.busy=True
             try:
-                answer={'content':self.dispatch(name,args)}
+                answer={'content':self.dispatch(name,args,owner)}
             finally:
                 self.busy=False
         except Exception as exc:
@@ -409,11 +454,17 @@ class AgentSession(QObject):
             result.append((path,base))
         return result
 
-    def check_reservation(self, paths):
+    def check_reservation(self, paths, *, allow_managed=False):
         w=self.w
+        paths=list(paths)
         if w.autoAnnotationThread is not None:
             raise ValueError('Finish the local model job before starting an agent task')
-        if w.filePath and any(w.fileModel._pathKey(p)==w.fileModel._pathKey(w.filePath) for p in paths):
+        if not allow_managed and self.managed.locked_paths() and any(
+                self.managed.locked(p,w.annotationBasePathForImage(p)) for p in paths):
+            raise ValueError('An image or its annotation is already reserved by another task.')
+        current_base=canonical(w.annotationBasePathForImage(w.filePath)) if w.filePath else None
+        if current_base and any(w.fileModel._pathKey(p)==w.fileModel._pathKey(w.filePath) or
+                                canonical(w.annotationBasePathForImage(p))==current_base for p in paths):
             if (w.dirty or w._labelEditorActive or w.canvas.current is not None or
                     w.playing or QApplication.mouseButtons() & Qt.LeftButton or QApplication.activeModalWidget()):
                 raise ValueError('Finish and save the manual edit of the image you want to reserve')
@@ -593,20 +644,61 @@ class AgentSession(QObject):
             raise ValueError('Rework is not active. Check task_status; a stopped task must not restart automatically.')
         return self.deliver()
 
-    def dispatch(self,name,args):
+    def dispatch(self,name,args,owner=None):
+        if name=='_disconnect_managed_worker' and owner and args=={}:
+            self.managed.disconnect(owner)
+            if self.active and self.legacy_owner==owner:
+                self.stop_task()
+            return self.content({'disconnected':True})
         if name not in TOOLS or not isinstance(args,dict):
             raise ValueError('Unsupported MCP request')
         q=self.queue
         if not q or self.context()!=q.ctx:
             raise ValueError('Project, class preset or output format changed. Re-enable MCP for this project.')
         self.check_args(name,args)
+        managed=self.managed
+        registry=managed.attach()
+        if name=='list_tasks':
+            return managed.list_tasks(owner)
+        if name=='claim_task':
+            return managed.claim(args,owner)
+        if name=='current_task_image':
+            return managed.dispatch(name,args,owner)
+        meta=registry.get(args['task_id']) if args.get('task_id') else None
         if name=='task_status':
+            meta=meta or (registry.owned(owner) if not args.get('task_id') else None)
+            if meta:
+                info=managed.summary(meta,owner)
+                info.update(classes=q.ctx['classes'],format=q.ctx['format'])
+                return self.content(info)
             job=args.get('task_id') or self.active or q.latest()
             info=q.summary(job) if job else {}
+            queued=[task for task in registry.list() if task['state']=='queued']
+            ready=sum(q.summary(task['task_id'],details=False)['remaining'] for task in queued)
             info.update(classes=q.ctx['classes'],format=q.ctx['format'],active=bool(job and job==self.active),
-                        staged_count=len(self.staged),
-                        staged_mode='rework' if self.staged_rework else 'annotation' if self.staged else None)
+                        staged_count=len(self.staged) if self.staged else ready,
+                        staged_mode='rework' if self.staged_rework else 'annotation' if self.staged
+                        else queued[0]['kind'] if len(queued)==1 else None)
             return self.content(info)
+        if meta and name in ('preview_box','submit_and_next','edit_labels_and_next'):
+            return managed.dispatch(name,args,owner)
+        if name=='start_task' and args.get('resume_task_id') and registry.get(args['resume_task_id']):
+            if len(args)!=1:
+                raise ValueError('Resume with resume_task_id alone')
+            return managed.dispatch('current_task_image',{'task_id':args['resume_task_id']},owner)
+        if (name in ('start_task','request_rework') and args.get('use_staged') is True
+                and not self.staged):
+            queued=[task for task in registry.list() if task['state']=='queued']
+            if name=='request_rework':
+                queued=[task for task in queued if task['kind']=='rework']
+            if len(queued)>1:
+                raise ValueError('Several tasks are waiting. Use list_tasks and claim_task with the assigned task ID.')
+            if len(queued)==1:
+                if set(args)-{'use_staged','instructions','classes'}:
+                    raise ValueError('Use list_tasks and claim_task to choose a managed task.')
+                claim={key:args[key] for key in ('instructions','classes') if key in args}
+                claim['task_id']=queued[0]['task_id']
+                return managed.claim(claim,owner)
         if name=='list_images':
             return self.list_images(args)
         if name=='inspect_image':
@@ -615,11 +707,25 @@ class AgentSession(QObject):
             return self.content(dict(image=self.relative(path),width=w,height=h,
                                      preview_width=image.width(),preview_height=image.height()),encoded)
         if name=='request_rework':
-            return self.request_rework(args)
+            if registry.owned(owner) or (self.active and self.legacy_owner and owner!=self.legacy_owner):
+                raise ValueError('This agent cannot replace another running task.')
+            if meta and meta['state'] in ('queued','running','paused'):
+                raise ValueError('Finish or stop the source task before starting its rework.')
+            result=self.request_rework(args)
+            self.legacy_owner=owner if self.active else None
+            return result
         if name=='start_rework':
+            if registry.get(args['rework_id']):
+                return managed.dispatch('current_task_image',{'task_id':args['rework_id']},owner)
+            if self.legacy_owner and owner!=self.legacy_owner:
+                raise ValueError('This agent does not own the running task')
             return self.start_rework(args)
         if name=='start_task':
-            return self.initiate(args)
+            if registry.owned(owner) or (self.active and self.legacy_owner and owner!=self.legacy_owner):
+                raise ValueError('This agent cannot start or resume another running task.')
+            result=self.initiate(args)
+            self.legacy_owner=owner if self.active else None
+            return result
         job=args['task_id']
         preview = name == 'preview_box'
         if not preview and job and not self.active:
@@ -629,6 +735,8 @@ class AgentSession(QObject):
                 return self.content(dict(last,complete=True))
         if self.active!=job or not job:
             raise ValueError('Task is inactive. Check task_status and explicitly resume.')
+        if self.legacy_owner and owner!=self.legacy_owner:
+            raise ValueError('This agent does not own the running task')
         token=args['image_token']
         r=q.db.execute('SELECT * FROM frame WHERE job=? AND token=?',(job,token)).fetchone()
         if not r:
@@ -738,7 +846,7 @@ class AgentSession(QObject):
             else:
                 summary['complete']=True
                 self.update_task_rows(None)
-                self.active=self.issued=None
+                self.active=self.issued=self.legacy_owner=None
                 self.claimed.clear()
                 self.monitor.preview.setImage()
                 self.sync_reservations(relocate=False)

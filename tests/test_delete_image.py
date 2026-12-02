@@ -118,8 +118,7 @@ class DeleteImageTests(unittest.TestCase):
             for text in ('Mark %d selected image(s) for review','Unmark %d selected image(s)',
                          'Recycle %d selected image(s) and labels…'):
                 self.assertIn(tr(text) % 2,actions)
-            self.assertIn(tr('Add to Agent Task (unlabeled only)'),actions)
-            self.assertIn(tr('Stage for rework (existing labels)'),actions)
+            self.assertIn(tr('New agent task'),actions)
             actions[tr('Mark %d selected image(s) for review') % 2].trigger()
         with mock.patch.object(w.fileListContextMenu,'exec_',side_effect=choose):
             w.showFileListContextMenu(pos)
