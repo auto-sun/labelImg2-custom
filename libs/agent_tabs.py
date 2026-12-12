@@ -15,9 +15,8 @@ from PyQt5.QtWidgets import (
 from .agent_review import AgentReviewEditor
 from .agent_image_picker import TaskImagePicker
 from .agent_window import AgentPreview, task_timing_text, update_rework_stats_label, format_duration
-from .workspace_icons import icon
-from .workspace_theme import (ACCENT, CANVAS, HOVER, MUTED, SIDEBAR, SURFACE, TEXT,
-                              WorkspaceRows, ui_font)
+from .workspace_icons import bind_icon
+from .workspace_theme import colors, WorkspaceRows, ui_font
 
 
 TASK_TYPE = {'annotation': 'Annotate images', 'rework': 'Edit existing labels'}
@@ -32,7 +31,7 @@ FRAME_STATE = {
 }
 
 
-WORKSPACE_STYLE = f"""
+WORKSPACE_STYLE = """
 QWidget#agentTabStrip, QWidget#embeddedTaskPage, QWidget#taskHeader, QTabBar#agentTaskTabs {{
     color: {TEXT}; background: {SURFACE}; border: none;
 }}
@@ -49,7 +48,7 @@ QLabel#taskDockHeader, QLabel#createTaskDescription, QLabel#taskStatusBadge {{
     color: {MUTED}; font: 11px "Microsoft YaHei UI";
 }}
 QLabel#taskStatusBadge {{ background: {SIDEBAR}; padding: 4px 8px; border-radius: 4px; }}
-QWidget#embeddedTaskPage QPushButton#taskPrimary {{ background: {ACCENT}; color: {SURFACE}; }}
+QWidget#embeddedTaskPage QPushButton#taskPrimary {{ background: {ACCENT}; color: {ON_ACCENT}; }}
 QWidget#embeddedTaskPage QPushButton:disabled {{ background: {HOVER}; color: {MUTED}; }}
 """
 
@@ -89,11 +88,11 @@ class _MetricRows(QLabel):
                 value = line[number.start():]
                 line = line[:number.start()].rstrip(' :：')
                 painter.setFont(ui_font(numbers=True))
-                painter.setPen(QColor(TEXT))
+                painter.setPen(QColor(colors['TEXT']))
                 painter.drawText(rect, Qt.AlignRight | Qt.AlignVCenter, value)
                 rect.adjust(0, 0, -painter.fontMetrics().horizontalAdvance(value)-8, 0)
             painter.setFont(ui_font())
-            painter.setPen(QColor(MUTED))
+            painter.setPen(QColor(colors['MUTED']))
             painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter,
                              painter.fontMetrics().elidedText(line, Qt.ElideRight, max(0,rect.width())))
 
@@ -113,6 +112,9 @@ class TaskTabWorkspace(QWidget):
     closed = pyqtSignal(str)
     activeChanged = pyqtSignal(str)
 
+    def applyTheme(self):
+        self.setStyleSheet(WORKSPACE_STYLE.format(**colors))
+
     def __init__(self, window, main_workspace, docks, tr):
         # A QMainWindow owns its current central widget: take it rather than
         # replacing it in place (which schedules deletion of the main canvas).
@@ -127,7 +129,7 @@ class TaskTabWorkspace(QWidget):
         self._active_task = ''
         self._pages = {}
         self._menu_entries = []
-        self.setStyleSheet(WORKSPACE_STYLE)
+        self.applyTheme()
         self.tabbar = QTabBar()
         self.tabbar.setObjectName('agentTaskTabs')
         self.tabbar.setDrawBase(False)
@@ -140,7 +142,7 @@ class TaskTabWorkspace(QWidget):
         self.tabbar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.new_button = QToolButton()
         self.new_button.setObjectName('agentTabCommand')
-        self.new_button.setIcon(icon('plus'))
+        bind_icon(self.new_button, 'plus')
         self.new_button.setIconSize(QSize(16, 16))
         self.new_button.setFixedSize(32, 32)
         self.new_button.clicked.connect(self.newRequested)
@@ -230,7 +232,7 @@ class TaskTabWorkspace(QWidget):
             self.tabbar.setTabData(index, task_id)
             button = QToolButton(self.tabbar)
             button.setObjectName('agentTabClose')
-            button.setIcon(icon('close'))
+            bind_icon(button, 'close')
             button.setIconSize(QSize(16, 16))
             button.setFixedSize(24, 24)
             button.setFocusPolicy(Qt.StrongFocus)
@@ -344,8 +346,8 @@ class _TaskPreview(AgentPreview):
             super().paintEvent(event)
             return
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(CANVAS))
-        painter.setPen(QColor(SURFACE))
+        painter.fillRect(self.rect(), QColor(colors['CANVAS']))
+        painter.setPen(QColor(colors['ON_CANVAS']))
         painter.drawText(self.rect().adjusted(16, 12, -16, -12),
                          Qt.AlignCenter | Qt.TextWordWrap, self.empty_text)
 
@@ -493,8 +495,8 @@ class TaskTabPage(QWidget):
         controls.addWidget(self.more)
         self.prev_image_button = QToolButton()
         self.next_image_button = QToolButton()
-        self.prev_image_button.setIcon(icon('prev'))
-        self.next_image_button.setIcon(icon('next'))
+        bind_icon(self.prev_image_button, 'prev')
+        bind_icon(self.next_image_button, 'next')
         self.prev_image_button.clicked.connect(lambda: self.navigate(-1))
         self.next_image_button.clicked.connect(lambda: self.navigate(1))
         file_controls = QHBoxLayout()
@@ -616,7 +618,7 @@ class TaskTabPage(QWidget):
         self.labels.clear()
         if empty_text is not None:
             item = QListWidgetItem(empty_text, self.labels)
-            item.setForeground(QColor(MUTED))
+            item.setForeground(QColor(colors['MUTED']))
         for label, count in counts.items():
             item = QListWidgetItem(f'{label} ({count})', self.labels)
             item.setToolTip(label)

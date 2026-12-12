@@ -9,7 +9,7 @@ from .ui_geometry import (available_screen_geometry, reachable_window_title, rec
                           screen_work_areas, squashed_task_window)
 from .window_motion import MotionDialog
 from .label_layout import LabelLayout
-from .workspace_theme import CANVAS, class_color, draw_shadow, ui_font
+from .workspace_theme import colors, outline_color, draw_shadow, ui_font
 from .windows_window_placement import windows_window_placement
 
 
@@ -60,6 +60,19 @@ class AgentPreview(QWidget):
         self.image = None
         self.original = (1, 1)
         self.boxes = {}
+        self.setMouseTracking(True)
+        self._hover_point = None
+
+    def mouseMoveEvent(self, event):
+        self._hover_point = event.localPos()
+        if self.boxes:
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover_point = None
+        self.update()
+        super().leaveEvent(event)
 
     def setImage(self, image=None, size=(1, 1)):
         self.image, self.original = image, size
@@ -80,7 +93,7 @@ class AgentPreview(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(CANVAS))
+        painter.fillRect(self.rect(), QColor(colors['CANVAS']))
         if self.image is None:
             return
         painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
@@ -95,10 +108,12 @@ class AgentPreview(QWidget):
         layout = LabelLayout(target)
         for slot, (label, points) in self.boxes.items():
             polygon = QPolygonF([origin + QPointF(x * scale, y * scale) for x, y in points])
-            painter.setPen(QPen(class_color(label), 1.5, Qt.SolidLine))
+            active = (self._hover_point is not None and
+                      polygon.containsPoint(self._hover_point, Qt.OddEvenFill))
+            painter.setPen(QPen(outline_color(label, active), 1.5, Qt.SolidLine))
             painter.drawPolygon(polygon)
             point = polygon.boundingRect().topLeft()
-            layout.add(painter, point, '#%d %s' % (slot, label))
+            layout.add(painter, point, '#%d %s' % (slot, label), active)
         layout.paint(painter)
 
 

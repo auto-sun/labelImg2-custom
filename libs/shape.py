@@ -6,7 +6,7 @@ from PyQt5.QtGui import *
 from PyQt5.QtCore import *
 
 from libs.lib import distance
-from .workspace_theme import SURFACE, class_color, translucent
+from .workspace_theme import colors, class_color, outline_color, translucent
 import sys
 import math
 
@@ -116,9 +116,10 @@ class Shape(object):
     def setOpen(self):
         self._closed = False
 
-    def paint(self, painter, layout=None):
+    def paint(self, painter, layout=None, hovered=False):
         if self.points:
-            color = class_color(self.label)
+            active = self.selected or hovered
+            color = outline_color(self.label, active)
             pen = QPen(color, (2.5 if self.selected else 1.5) / self.scale, Qt.SolidLine)
             painter.setPen(pen)
 
@@ -141,7 +142,7 @@ class Shape(object):
                 painter.fillPath(line_path, translucent(color, .12 if self.selected else .06))
             painter.drawPath(line_path)
             if self.highlightCorner or self.selected:
-                painter.setPen(QPen(QColor(SURFACE), 1.5 / self.scale))
+                painter.setPen(QPen(QColor(colors['ON_CANVAS']), 1.5 / self.scale))
                 painter.drawPath(vrtx_path)
                 painter.fillPath(vrtx_path, color)
                 painter.setPen(pen)
@@ -170,7 +171,7 @@ class Shape(object):
                                       if label_text else extra_text)
                     painter.setPen(color)
                     if layout is not None and label_text:
-                        layout.add(painter, QPointF(min_x, min_y), label_text)
+                        layout.add(painter, QPointF(min_x, min_y), label_text, active)
                     elif label_text:
                         baseline = max(min_y, QFontMetricsF(font).ascent())
                         painter.drawText(int(min_x), int(baseline), label_text)
@@ -185,7 +186,7 @@ class Shape(object):
                 center_path.lineTo(self.center)
 
                 pen.setWidthF(1 / self.scale)
-                pen.setColor(translucent(color, .64))
+                pen.setColor(color)
                 painter.setPen(pen)
                 painter.drawPath(center_path)
                 #d = self.point_size / self.scale

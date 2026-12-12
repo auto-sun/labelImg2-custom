@@ -5,7 +5,7 @@ from PyQt5.QtCore import QSize, Qt
 from PyQt5.QtGui import QIcon, QPainter, QPixmap
 from PyQt5.QtSvg import QSvgRenderer
 
-from .workspace_theme import ACCENT, TEXT
+from .workspace_theme import colors
 
 _PATHS = {
     'image': 'M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2z M3 16l5-5 4 4 3-3 6 6 M16 8a1 1 0 1 0 .01 0',
@@ -36,13 +36,18 @@ _PATHS = {
 }
 
 
-@lru_cache(maxsize=None)
-def icon(name):
+def bind_icon(target, name):
+    target.setProperty('workspaceIcon', name)
+    target.setIcon(_icon(name, colors['TEXT'], colors['ACCENT']))
+
+
+@lru_cache(maxsize=64)
+def _icon(name, text, accent):
     result = QIcon()
     for mode, state, color, opacity in (
-            (QIcon.Normal, QIcon.Off, TEXT, 1),
-            (QIcon.Disabled, QIcon.Off, TEXT, .32),
-            (QIcon.Normal, QIcon.On, ACCENT, 1)):
+            (QIcon.Normal, QIcon.Off, text, 1),
+            (QIcon.Disabled, QIcon.Off, text, .42),
+            (QIcon.Normal, QIcon.On, accent, 1)):
         svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
                f'<path fill="none" stroke="{color}" stroke-width="1.8" '
                f'stroke-linejoin="round" stroke-linecap="round" d="{_PATHS[name]}"/></svg>')

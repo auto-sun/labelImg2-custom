@@ -5,15 +5,25 @@ from PyQt5.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 
 from .lib import generateColorByText
 
-CANVAS = '#232428'
-SIDEBAR = '#F7F7F5'
-SURFACE = '#FFFFFF'
-HOVER = '#EFEFEC'
-SELECTED = '#E6F2F0'
-TEXT = '#1C1B1A'
-MUTED = '#6B6966'
-DIVIDER = '#E5E3DF'
-ACCENT = '#0F766E'
+THEMES = {
+    'light': dict(CANVAS='#232428', SIDEBAR='#F7F7F5', SURFACE='#FFFFFF',
+                  HOVER='#EFEFEC', SELECTED='#E6F2F0', TEXT='#1C1B1A',
+                  MUTED='#6B6966', DIVIDER='#E5E3DF', ACCENT='#0F766E',
+                  ON_ACCENT='#FFFFFF', ON_CANVAS='#FFFFFF', SHADOW='#1C1B1A'),
+    'dark': dict(CANVAS='#17181A', SIDEBAR='#1F2023', SURFACE='#26272B',
+                 HOVER='#2E2F34', SELECTED='#123B36', TEXT='#E8E6E3',
+                 MUTED='#9B9894', DIVIDER='#333438', ACCENT='#2DD4BF',
+                 ON_ACCENT='#17181A', ON_CANVAS='#E8E6E3', SHADOW='#17181A'),
+}
+# Painters keep the same mapping across a live switch, including hidden task pages.
+colors = THEMES['light'].copy()
+DEFAULT_OPACITY = 85
+label_opacity = DEFAULT_OPACITY / 100
+
+
+def set_opacity(percent):
+    global label_opacity
+    label_opacity = max(0, min(100, percent)) / 100
 
 
 def ui_font(size=13, numbers=False):
@@ -29,13 +39,17 @@ def translucent(color, opacity):
 
 
 def class_color(label):
-    return generateColorByText(label) if label else QColor(SURFACE)
+    return generateColorByText(label) if label else QColor(colors['ON_CANVAS'])
+
+
+def outline_color(label, active=False):
+    return translucent(class_color(label), 1 if active else max(.30, label_opacity))
 
 
 def draw_shadow(painter, rect):
     # One soft, offset shadow; the source image itself stays unfiltered.
     painter.fillRect(rect.translated(0, 4).adjusted(-4, 0, 4, 0),
-                     translucent(TEXT, .24))
+                     translucent(colors['SHADOW'], .24))
 
 
 def draw_check(painter, x, y, color):
@@ -49,15 +63,15 @@ def draw_check(painter, x, y, color):
     painter.restore()
 
 
-def draw_chip(painter, rect, text, color):
+def draw_chip(painter, rect, text, color, active=False):
     painter.save()
     painter.setRenderHint(QPainter.Antialiasing)
     painter.setPen(Qt.NoPen)
-    painter.setBrush(translucent(CANVAS, .82))
+    painter.setBrush(translucent(colors['CANVAS'], 1 if active else label_opacity))
     painter.drawRoundedRect(rect, 4, 4)
-    painter.setBrush(color)
+    painter.setBrush(translucent(color, 1))
     painter.drawEllipse(QPointF(rect.left()+8, rect.center().y()), 3, 3)
-    painter.setPen(QColor(SURFACE))
+    painter.setPen(QColor(colors['ON_CANVAS']))
     painter.drawText(rect.adjusted(16, 0, -8, 0), Qt.AlignVCenter | Qt.AlignLeft | Qt.TextSingleLine, text)
     painter.restore()
 
@@ -80,9 +94,9 @@ class WorkspaceRows(QStyledItemDelegate):
         current = index == self.view.currentIndex() and self.kind != 'labels'
         hover = option.state & QStyle.State_MouseOver
         rect = option.rect
-        painter.fillRect(rect, QColor(SELECTED if current or selected else HOVER if hover else SURFACE))
+        painter.fillRect(rect, QColor(colors['SELECTED' if current or selected else 'HOVER' if hover else 'SURFACE']))
         if current:
-            painter.fillRect(QRect(rect.left(), rect.top(), 2, rect.height()), QColor(ACCENT))
+            painter.fillRect(QRect(rect.left(), rect.top(), 2, rect.height()), QColor(colors['ACCENT']))
         body = rect.adjusted(12, 0, -12, 0)
         text, count, check = index.data() or '', '', False
         muted = False
@@ -112,14 +126,14 @@ class WorkspaceRows(QStyledItemDelegate):
                 text = text.partition(' · ')[-1]
         if count:
             painter.setFont(ui_font(numbers=True))
-            painter.setPen(QColor(MUTED))
+            painter.setPen(QColor(colors['MUTED']))
             painter.drawText(body, Qt.AlignVCenter | Qt.AlignRight, count)
             body.adjust(0, 0, -max(24, painter.fontMetrics().horizontalAdvance(count))-8, 0)
         if check:
-            draw_check(painter, body.right()-8, body.center().y(), translucent(MUTED, .64))
+            draw_check(painter, body.right()-8, body.center().y(), translucent(colors['MUTED'], .64))
             body.adjust(0, 0, -24, 0)
         painter.setFont(ui_font())
-        painter.setPen(QColor(ACCENT if selected or current else MUTED if muted else TEXT))
+        painter.setPen(QColor(colors['ACCENT' if selected or current else 'MUTED' if muted else 'TEXT']))
         painter.drawText(body, Qt.AlignLeft | Qt.AlignVCenter,
                          painter.fontMetrics().elidedText(text, self.view.textElideMode(), max(0, body.width())))
         painter.restore()

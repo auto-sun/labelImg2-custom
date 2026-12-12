@@ -8,8 +8,7 @@ from PyQt5.QtGui import *
 from PyQt5.QtCore import *
 from PyQt5.QtWidgets import *
 from .shortcut_input import disable_ime_for_shortcuts
-from .workspace_theme import (ACCENT, HOVER, MUTED, SELECTED, SURFACE, TEXT, class_color,
-                              draw_check, ui_font)
+from .workspace_theme import colors, class_color, draw_check, ui_font
 
 
 @lru_cache(maxsize=4096)
@@ -117,7 +116,7 @@ class CLabelRowDelegate(QStyledItemDelegate):
         hovered = opt.state & QStyle.State_MouseOver
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(opt.rect, QColor(SELECTED if selected else HOVER if hovered else SURFACE))
+        painter.fillRect(opt.rect, QColor(colors['SELECTED' if selected else 'HOVER' if hovered else 'SURFACE']))
         group = not index.parent().isValid()
         text = opt.text
         area = opt.rect.adjusted(4, 0, -8, 0)
@@ -125,17 +124,17 @@ class CLabelRowDelegate(QStyledItemDelegate):
             check = opt.widget.style().subElementRect(QStyle.SE_ItemViewItemCheckIndicator, opt, opt.widget)
             x, y = check.center().x(), area.center().y()
             mark = QRectF(x - 6, y - 6, 12, 12)
-            painter.setPen(QPen(QColor(MUTED), 1))
+            painter.setPen(QPen(QColor(colors['MUTED']), 1))
             painter.setBrush(Qt.NoBrush)
             painter.drawRoundedRect(mark, 4, 4)
             if opt.checkState == Qt.Checked:
-                draw_check(painter, x, y, TEXT)
+                draw_check(painter, x, y, colors['TEXT'])
             elif opt.checkState == Qt.PartiallyChecked:
                 painter.drawLine(x-4, y, x+4, y)
             if group:
                 text = index.data(Qt.UserRole)
                 count = str(index.model().rowCount(index))
-                painter.setPen(QColor(MUTED))
+                painter.setPen(QColor(colors['MUTED']))
                 painter.setFont(ui_font(numbers=True))
                 painter.drawText(area, Qt.AlignRight | Qt.AlignVCenter, count)
                 area.adjust(0, 0, -painter.fontMetrics().horizontalAdvance(count)-12, 0)
@@ -144,7 +143,7 @@ class CLabelRowDelegate(QStyledItemDelegate):
             painter.drawEllipse(QPointF(x+20, y), 4, 4)
             area.setLeft(x+32)
         painter.setFont(ui_font())
-        painter.setPen(QColor(ACCENT if selected else TEXT if not index.column() else MUTED))
+        painter.setPen(QColor(colors['ACCENT' if selected else 'TEXT' if not index.column() else 'MUTED']))
         text = painter.fontMetrics().elidedText(text or '', Qt.ElideRight, max(0, area.width()))
         painter.drawText(area, Qt.AlignVCenter | (Qt.AlignCenter if group and index.column() else Qt.AlignLeft), text)
         painter.restore()

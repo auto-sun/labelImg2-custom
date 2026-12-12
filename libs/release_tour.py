@@ -160,7 +160,8 @@ class ReleaseTour(MotionDialog):
         layout.addLayout(controls)
         self.halo=QFrame(owner)
         self.halo.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.halo.setStyleSheet('border: 2px solid #39bfa5; border-radius: 5px; background: transparent;')
+        from .workspace_theme import colors
+        self.halo.setStyleSheet('border: 2px solid {ACCENT}; border-radius: 4px; background: transparent;'.format(**colors))
         self.halo.hide()
         self.halo_timer=QTimer(self,interval=180)
         self.halo_timer.timeout.connect(self.updateHalo)

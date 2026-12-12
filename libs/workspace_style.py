@@ -2,18 +2,17 @@
 from pathlib import Path
 
 from PyQt5.QtCore import QEvent, QPointF, QSize, Qt, QTimer
-from PyQt5.QtGui import QCursor
-from PyQt5.QtWidgets import (QGridLayout, QLabel, QProgressBar, QSizePolicy,
+from PyQt5.QtGui import QColor, QCursor, QPalette
+from PyQt5.QtWidgets import (QAction, QApplication, QGridLayout, QLabel, QProgressBar, QSizePolicy,
                              QToolButton, QWidget, QWidgetAction)
 
 from .fileView import CFileItemEditDelegate
-from .workspace_icons import icon
-from .workspace_theme import (ACCENT, CANVAS, DIVIDER, HOVER, MUTED, SELECTED, SIDEBAR,
-                              SURFACE, TEXT, WorkspaceRows, ui_font)
+from .workspace_icons import bind_icon
+from .workspace_theme import colors, THEMES, WorkspaceRows, ui_font
 
 
 _IMG = (Path(__file__).resolve().parent.parent / 'img').as_posix()
-_WORKSPACE = f"""
+_WORKSPACE = """
 QMainWindow, QMenuBar, QMenu, QStatusBar {{ background: {SURFACE}; color: {TEXT}; border: none; }}
 QMainWindow::separator {{ background: {SIDEBAR}; width: 4px; height: 4px; }}
 QMainWindow::separator:hover, QMenuBar::item:selected, QMenu::item:selected {{ background: {HOVER}; color: {TEXT}; }}
@@ -37,6 +36,9 @@ QToolBar QToolButton:checked, QDockWidget QToolButton:checked, QWidget#embeddedT
 }}
 QDockWidget {{ border: none; font: 11px "Microsoft YaHei UI"; color: {MUTED}; }}
 QDockWidget::title {{ background: {SIDEBAR}; text-align: left; padding: 4px 12px; border: none; }}
+QDockWidget {{ float-icon: url("{ARROW}-float.svg"); }}
+QTreeView#boxLabelTree::branch:has-children:closed {{ image: url("{ARROW}-right.svg"); }}
+QTreeView#boxLabelTree::branch:has-children:open {{ image: url("{ARROW}-down.svg"); }}
 QWidget#dockBody, QWidget#taskSidebar {{ background: {SIDEBAR}; color: {TEXT}; font: 13px "Microsoft YaHei UI"; }}
 QDockWidget QToolButton, QWidget#embeddedTaskPage QPushButton, QWidget#agentTabStrip QPushButton {{
     background: {SURFACE}; padding: 4px 8px; min-height: 16px;
@@ -63,15 +65,15 @@ QDockWidget QComboBox::drop-down, QToolBar QComboBox::drop-down, QWidget#embedde
     width: 16px; border: none;
 }}
 QToolBar QDoubleSpinBox::up-button, QToolBar QDoubleSpinBox::down-button {{ width: 16px; border: none; }}
-QToolBar QDoubleSpinBox::up-arrow {{ image: url("{_IMG}/workspace-up.svg"); width: 12px; height: 12px; }}
+QToolBar QDoubleSpinBox::up-arrow {{ image: url("{ARROW}-up.svg"); width: 12px; height: 12px; }}
 QToolBar QDoubleSpinBox::down-arrow, QToolBar QComboBox::down-arrow, QDockWidget QComboBox::down-arrow,
 QWidget#embeddedTaskPage QComboBox::down-arrow {{
-    image: url("{_IMG}/workspace-down.svg"); width: 12px; height: 12px;
+    image: url("{ARROW}-down.svg"); width: 12px; height: 12px;
 }}
 QToolButton::menu-indicator {{ image: none; width: 0; height: 0; }}
 QToolButton#taskMenu {{ padding-right: 16px; }}
 QToolButton#taskMenu::menu-indicator {{
-    image: url("{_IMG}/workspace-down.svg"); width: 12px; height: 12px;
+    image: url("{ARROW}-down.svg"); width: 12px; height: 12px;
     subcontrol-position: right center; subcontrol-origin: padding;
 }}
 QProgressBar#coverage, QProgressBar#taskProgress {{
@@ -87,7 +89,52 @@ QScrollBar:horizontal {{ height: 8px; }}
 QScrollBar::handle {{ background: {MUTED}; border-radius: 4px; min-width: 24px; min-height: 24px; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
+QMenu {{ padding: 4px; }}
+QMenu::separator {{ background: {DIVIDER}; height: 1px; margin: 4px 8px; }}
+QMenu::right-arrow {{ image: url("{ARROW}-right.svg"); width: 12px; height: 12px; }}
+QToolTip {{ background: {SURFACE}; color: {TEXT}; border: 1px solid {DIVIDER}; padding: 4px 8px; }}
+QMenu::item {{ padding: 4px 24px; border-radius: 4px; }}
+QMenu::item:checked {{ background: {SELECTED}; color: {ACCENT}; }}
+QMenu::item:disabled, QToolBar QAbstractSpinBox:disabled, QToolBar QComboBox:disabled {{ color: {MUTED}; }}
+QWidget#opacityRow {{ background: {SURFACE}; }}
+QWidget#opacityRow QLabel {{ color: {TEXT}; background: transparent; }}
+QSlider#opacitySlider::groove:horizontal {{ height: 4px; border-radius: 2px; background: {DIVIDER}; }}
+QSlider#opacitySlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 2px; }}
+QSlider#opacitySlider::handle:horizontal {{ background: {ACCENT}; width: 12px; margin: -4px 0; border-radius: 6px; }}
+QWidget#embeddedTaskPage QLabel {{ color: {TEXT}; }}
+QComboBox QAbstractItemView {{ background: {SURFACE}; color: {TEXT};
+    selection-background-color: {SELECTED}; selection-color: {ACCENT}; }}
 """
+
+
+def apply_theme(window, scheme):
+    """Recolour existing chrome only; don't recreate actions, models or timers."""
+    from .canvas import Canvas
+    colors.update(THEMES[scheme])
+    palette = QPalette()
+    for role, key in (
+            (QPalette.Window, 'SIDEBAR'), (QPalette.Button, 'SURFACE'),
+            (QPalette.Base, 'SURFACE'), (QPalette.AlternateBase, 'HOVER'),
+            (QPalette.ToolTipBase, 'SURFACE'), (QPalette.ToolTipText, 'TEXT'),
+            (QPalette.Highlight, 'SELECTED'), (QPalette.HighlightedText, 'ACCENT'),
+            (QPalette.Mid, 'DIVIDER'), (QPalette.PlaceholderText, 'MUTED'),
+            (QPalette.Link, 'ACCENT')):
+        palette.setColor(role, QColor(colors[key]))
+    for role in (QPalette.WindowText, QPalette.ButtonText, QPalette.Text):
+        palette.setColor(role, QColor(colors['TEXT']))
+        palette.setColor(QPalette.Disabled, role, QColor(colors['MUTED']))
+    QApplication.setPalette(palette)
+    arrow = _IMG + ('/workspace-dark' if scheme == 'dark' else '/workspace')
+    window.setStyleSheet(_WORKSPACE.format(ARROW=arrow, **colors))
+    window.agentSession.managed.tabs.applyTheme()
+    window.scrollArea.setStyleSheet('QScrollArea {{ background: {CANVAS}; border: none; }}'.format(**colors))
+    for target in window.findChildren((QAction, QToolButton)):
+        name = target.property('workspaceIcon')
+        if name:
+            bind_icon(target, name)
+    for canvas in window.findChildren(Canvas):
+        canvas.refreshBackground()
+    window.update()
 
 
 class _FileRows(WorkspaceRows, CFileItemEditDelegate):
@@ -169,7 +216,7 @@ def _toolbar(window):
         actions = (action for action in bar.actions()
                    if not action.isSeparator() and not isinstance(action, QWidgetAction))
         for action, name in zip(actions, names):
-            action.setIcon(icon(name))
+            bind_icon(action, name)
             button = bar.widgetForAction(action)
             if button:
                 button.setFixedSize(32, 32)
@@ -308,11 +355,10 @@ def apply_workspace_style(window):
         body.setFont(ui_font())
         body.layout().setContentsMargins(12, 4, 12, 8)
         body.layout().setSpacing(8)
-    window.setStyleSheet(_WORKSPACE)
     _toolbar(window)
     for button, symbol in ((window.prevButton, 'prev'), (window.nextButton, 'next'),
                            (window.playButton, 'play'), (window.refreshButton, 'refresh')):
-        button.defaultAction().setIcon(icon(symbol))
+        bind_icon(button.defaultAction(), symbol)
         button.setIconSize(QSize(16, 16))
         button.setFixedSize(24, 24)
         button.setStyleSheet('QToolButton { padding: 4px; }')
@@ -323,17 +369,18 @@ def apply_workspace_style(window):
     dock_layout = window.dock.widget().layout()
     for button, symbol in zip(controls, ('tags', 'folder', 'keyboard')):
         dock_layout.removeWidget(button)
-        (button.defaultAction() or button).setIcon(icon(symbol))
+        bind_icon(button.defaultAction() or button, symbol)
         button.setIconSize(QSize(16, 16))
     control_row = _ButtonRow(window.dock.widget(), controls)
     window.dockControlRow = control_row
     control_row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
     dock_layout.insertWidget(0, control_row)
     window.scrollArea.setFrameShape(window.scrollArea.NoFrame)
-    window.scrollArea.setStyleSheet(f'QScrollArea {{ background: {CANVAS}; border: none; }}')
     window.labelList.setMouseTracking(True)
     window.labelList.setAlternatingRowColors(False)
     _FileRows(window.fileListView)
     _statistics(window)
     _footer(window)
     window._workspace_style_applied = True
+    from .appearance import Appearance
+    window.appearance = Appearance(window, apply_theme)
