@@ -78,7 +78,7 @@ $broker = Join-Path $projectRoot 'dist\LabelImg2Custom\LabelImg2MCP.exe'
 $reply = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | & $broker
 $brokerExit = $LASTEXITCODE
 $toolNames = ($reply | ConvertFrom-Json).result.tools.name
-$missing = @('preview_box','list_tasks','claim_task','current_task_image','edit_labels_and_next') |
+$missing = @('preview_box','list_tasks','claim_task','current_task_image','edit_labels_and_next','patch_labels_and_next') |
     Where-Object { $_ -notin $toolNames }
 if ($brokerExit -ne 0 -or $missing) {
     throw 'Packaged MCP console executable failed its stdio smoke test.'

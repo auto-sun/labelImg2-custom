@@ -360,6 +360,11 @@ class TaskRegistry:
         # first, all in the same transaction as the ownership/reservation row.
         # source_job on other rework tasks is historical provenance, not ownership.
         params = [(job,) for job in jobs]
+        for table in ('task_changes', 'task_rework_frame_stats', 'task_image_timing_receipt', 'task_image_timing'):
+            # Offline cleanup may open an older database which has not yet
+            # run this version's optional metrics migrations.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                db.executemany(f'DELETE FROM {table} WHERE job=?', params)
         for table in ('managed_agent_resource', 'rework_frame', 'rework_job', 'task_timing',
                       'task_box_timing', 'frame', 'managed_agent_task'):
             db.executemany(f'DELETE FROM {table} WHERE job=?', params)
@@ -369,8 +374,9 @@ class TaskRegistry:
     def reopen(self, job):
         return self._transition(job, 'queued', allowed=('paused', 'stopped'))
 
-    def complete(self, job):
-        return self._transition(job, 'complete', allowed=('running',), keep_worker=True)
+    def complete(self, job, *, manual=False):
+        allowed = ('queued', 'paused', 'stopped') if manual else ('running',)
+        return self._transition(job, 'complete', allowed=allowed, keep_worker=True)
 
     def pause(self, job):
         return self._transition(job, 'paused', allowed=('running',), keep_worker=True)

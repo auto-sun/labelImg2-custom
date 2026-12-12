@@ -10,7 +10,7 @@ from collections import Counter
 from time import monotonic
 from xml.etree import ElementTree
 
-from .annotation_patch import merge_xml, merge_yolo
+from .annotation_patch import merge_xml, merge_yolo, patch_xml, patch_yolo
 from .pascal_voc_io import PascalVocReader, PascalVocWriter
 from .yolo_obb_io import YoloReader, save_yolo_annotations
 
@@ -64,13 +64,27 @@ def exists_label(base):
     return any(os.path.lexists(base + ext) for ext in ('.xml', '.txt'))
 
 
-def box_geometry(box, width, height, classes, allowed, fmt):
-    """Validate one box for both the live overlay and the output writer."""
-    if not isinstance(box, dict) or set(box) - {'class_id','cx','cy','w','h','angle_deg'}:
-        raise ValueError('Invalid box fields')
+def resolve_class(box, classes, allowed):
+    """Names refer to the whole preset, never to the filtered allowed list."""
     cid = box.get('class_id')
+    if 'class_name' in box:
+        name = box['class_name']
+        if not isinstance(name, str) or not name.strip() or classes.count(name) != 1:
+            raise ValueError('class_name must match exactly one project class (case sensitive)')
+        index = classes.index(name)
+        if 'class_id' in box and (type(cid) is not int or cid != index):
+            raise ValueError('class_name and class_id disagree; check the current project classes')
+        cid = index
     if type(cid) is not int or not 0 <= cid < len(classes) or classes[cid] not in allowed:
         raise ValueError('class_id outside task class list')
+    return cid
+
+
+def box_geometry(box, width, height, classes, allowed, fmt):
+    """Validate one box for both the live overlay and the output writer."""
+    if not isinstance(box, dict) or set(box) - {'class_id','class_name','cx','cy','w','h','angle_deg'}:
+        raise ValueError('Invalid box fields')
+    cid = resolve_class(box, classes, allowed)
     values = [box.get(k) for k in ('cx','cy','w','h')] + [box.get('angle_deg', 0)]
     if any(type(v) not in (int, float) or not math.isfinite(v) for v in values):
         raise ValueError('Box geometry must contain finite numbers')
@@ -98,10 +112,12 @@ def write_boxes(path, image, width, height, classes, allowed, fmt, boxes, *, fra
     writer = PascalVocWriter(os.path.basename(os.path.dirname(image)),
                              os.path.basename(image), [height, width, 3], localImgPath=image)
     shapes = []
+    rotated_order = []
     for box in boxes:
         label, points, angle = box_geometry(box, width, height, classes, allowed, fmt)
         shapes.append(dict(label=label, points=points))
         if fmt == 'xml':
+            rotated_order.append(bool(angle))
             if angle:
                 writer.addRotatedBndBox(box['cx'], box['cy'], box['w'], box['h'], angle, label, False, '')
             else:
@@ -110,6 +126,11 @@ def write_boxes(path, image, width, height, classes, allowed, fmt, boxes, *, fra
         # A fragment only needs new objects; skip the full writer's whitespace formatting.
         root = ElementTree.Element('annotation')
         writer.appendObjects(root)
+        # The exporter groups horizontal boxes before OBBs, but patch
+        # fragments are addressed by the order of boxes in the request.
+        horizontal = iter(root[:len(writer.boxlist)])
+        rotated = iter(root[len(writer.boxlist):])
+        root[:] = [next(rotated if is_rotated else horizontal) for is_rotated in rotated_order]
         ElementTree.ElementTree(root).write(path, encoding='utf-8')
     elif fmt == 'xml':
         writer.save(path)
@@ -188,8 +209,14 @@ class AgentQueue:
             submitted_elapsed REAL NOT NULL, submitted_boxes INTEGER NOT NULL,
             box_timing_offset REAL NOT NULL);
           CREATE TABLE IF NOT EXISTS rework_job(job TEXT PRIMARY KEY, source_job TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS task_changes(job TEXT NOT NULL,seq INTEGER NOT NULL,
+            before_data BLOB,after_data BLOB NOT NULL,saved_stamp TEXT NOT NULL,
+            restored INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(job,seq));
           CREATE TABLE IF NOT EXISTS rework_frame(job TEXT NOT NULL, seq INTEGER NOT NULL,
             digest TEXT NOT NULL, image_stamp TEXT NOT NULL, PRIMARY KEY(job,seq));
+          CREATE TABLE IF NOT EXISTS task_rework_frame_stats(job TEXT NOT NULL, seq INTEGER NOT NULL,
+            modified INTEGER NOT NULL, added INTEGER NOT NULL, deleted INTEGER NOT NULL,
+            PRIMARY KEY(job,seq));
         """)
 
     def load_timing(self, job):
@@ -260,6 +287,10 @@ class AgentQueue:
 
     def finish(self, r, state, reason=''):
         with self.db:
+            if state not in ('annotated', 'empty'):
+                self.db.execute('DELETE FROM task_changes WHERE job=? AND seq=?', (r['job'], r['seq']))
+                self.db.execute('DELETE FROM task_rework_frame_stats WHERE job=? AND seq=?',
+                                (r['job'], r['seq']))
             self.db.execute('UPDATE frame SET state=?,reason=? WHERE job=? AND seq=?',
                             (state,reason,r['job'],r['seq']))
 
@@ -305,10 +336,11 @@ class AgentQueue:
             if self.ctx['format'] == 'xml':
                 reader = PascalVocReader(target, strict=True)
             else:
-                reader = YoloReader(target, width, height, self.ctx['classes'])
+                reader = YoloReader(target, width, height, self.ctx['classes'],
+                                    expected_format=self.ctx['format'])
             labels = {name: i for i, name in enumerate(self.ctx['classes'])}
-            previous = [dict(label=label, class_id=labels.get(label), corners=points)
-                        for label, points, *_ in reader.getShapes()]
+            previous = [dict(box_id=index, label=label, class_id=labels.get(label), corners=points)
+                        for index, (label, points, *_) in enumerate(reader.getShapes(), 1)]
             if len(previous) > 2000 or any(not math.isfinite(value)
                     for box in previous for point in box['corners'] for value in point):
                 raise ValueError('Previous annotations exceed the supported limits.')
@@ -346,12 +378,12 @@ class AgentQueue:
             if os.path.exists(temp):
                 os.unlink(temp)
 
-    def next(self, job):
+    def next(self, job, *, blocked=None):
         self.job(job)
         # One bounded pass; the client can continue polling large already-labelled ranges.
         for _ in range(128):
             r = self.head(job)
-            if r is None:
+            if r is None or (blocked is not None and blocked(r)):
                 return None
             guard = self.rework_guard(r)
             if r['state']=='writing':
@@ -384,10 +416,16 @@ class AgentQueue:
             raise ValueError('Provide a review reason')
         return self._submit(job,token,outcome,boxes,reason) is not None
 
-    def submit_edit(self,job,token,mode,boxes,replace_ids=None):
+    def submit_edit(self,job,token,mode,boxes,replace_ids=None,replace_names=None):
         """Keep old boxes on disk; the MCP client supplies only new boxes."""
         if not isinstance(boxes,list) or len(boxes)>2000:
             raise ValueError('Invalid box list (max 2000)')
+        if replace_names is not None:
+            if not isinstance(replace_names, list) or replace_ids is not None:
+                raise ValueError('Provide either class_names or class_ids')
+            allowed = set(json.loads(self.job(job)['allowed']))
+            replace_ids = [resolve_class({'class_name': n}, self.ctx['classes'], allowed)
+                           for n in replace_names]
         if mode == 'append':
             if replace_ids is not None:
                 raise ValueError('append does not accept class_ids')
@@ -404,7 +442,67 @@ class AgentQueue:
             raise ValueError('Invalid label edit mode')
         return self._submit(job,token,None,boxes,'',edit=set(replace_ids))
 
-    def _submit(self,job,token,outcome,boxes,reason,edit=None):
+    def submit_patch(self, job, token, operations):
+        """Apply explicitly classified changes to a protected label in one submission."""
+        if not isinstance(operations, list) or len(operations) > 2000:
+            raise ValueError('Expected an operations list containing at most 2000 changes')
+        classes = self.ctx['classes']
+        allowed = set(json.loads(self.job(job)['allowed']))
+        boxes, targets, additions = [], {}, []
+        for operation in operations:
+            if not isinstance(operation, dict):
+                raise ValueError('Invalid box operation')
+            action = operation.get('op')
+            keys = set(operation)
+            if action == 'add' and keys == {'op', 'box'}:
+                additions.append(len(boxes))
+                boxes.append(operation['box'])
+                continue
+            if not ((action == 'delete' and keys == {'op', 'box_id'}) or
+                    (action == 'update' and keys in ({'op', 'box_id', 'class_id'},
+                                                     {'op', 'box_id', 'class_name'},
+                                                     {'op', 'box_id', 'class_name', 'class_id'},
+                                                     {'op', 'box_id', 'box'}))):
+                raise ValueError('Invalid box operation; use add, delete or update with its required fields')
+            box_id = operation['box_id']
+            if type(box_id) is not int or not 1 <= box_id <= 2000:
+                raise ValueError('box_id must be an integer between 1 and 2000')
+            if box_id in targets:
+                raise ValueError('Each existing box_id can be changed at most once per image')
+            if action == 'delete':
+                targets[box_id] = ('delete', None)
+            elif 'class_id' in operation or 'class_name' in operation:
+                targets[box_id] = ('class', resolve_class(operation, classes, allowed))
+            else:
+                targets[box_id] = ('box', len(boxes))
+                boxes.append(operation['box'])
+        return self._submit(job, token, None, boxes, '', patch=(targets, additions))
+
+    def rework_frame_stats(self, job, seq):
+        self.job(job)
+        row = self.db.execute("""
+            SELECT s.modified,s.added,s.deleted FROM task_rework_frame_stats s
+            JOIN frame f ON f.job=s.job AND f.seq=s.seq
+            WHERE s.job=? AND s.seq=? AND f.state IN ('annotated','empty')
+        """, (job, seq)).fetchone()
+        return dict(row) if row is not None else None
+
+    def rework_stats(self, job):
+        """Sum only finalized exact operations, separately flagging older/opaque edits."""
+        self.job(job)
+        row = self.db.execute("""
+            SELECT COALESCE(SUM(s.modified),0) AS modified,
+                   COALESCE(SUM(s.added),0) AS added, COALESCE(SUM(s.deleted),0) AS deleted,
+                   COUNT(*)-COUNT(s.seq) AS unclassified_images
+            FROM rework_frame r
+            JOIN frame f ON f.job=r.job AND f.seq=r.seq
+            LEFT JOIN task_rework_frame_stats s ON s.job=r.job AND s.seq=r.seq
+            WHERE r.job=? AND f.state IN ('annotated','empty')
+              AND COALESCE(f.reason,'') <> 'Saved manually in task page'
+        """, (job,)).fetchone()
+        return dict(row)
+
+    def _submit(self,job,token,outcome,boxes,reason,edit=None,patch=None):
         j = self.job(job)
         r = self.db.execute('SELECT * FROM frame WHERE job=? AND token=?',(job,token)).fetchone()
         if r is None:
@@ -415,13 +513,16 @@ class AgentQueue:
             raise ValueError('Stale or unissued image; explicitly resume the task')
         target = self.target(r)
         guard = self.rework_guard(r)
-        if edit is not None and guard is None:
+        partial = edit is not None or patch is not None
+        if partial and guard is None:
             raise ValueError('Label edits require an existing label in an authorized rework task')
         if not self.label_writable(r, guard):
             raise ValueError('A label already exists or changed. Resume to skip it; never overwrite.')
         if outcome=='review':
             self.finish(r,'review',reason)
             return 0
+        if patch is not None and self.previous_annotations(r, r['w'], r['h']).get('previous_annotations_unavailable'):
+            raise ValueError('Existing annotations could not be read for a box patch')
         folder=os.path.dirname(target)
         os.makedirs(folder,exist_ok=True)
         fd,tmp=tempfile.mkstemp(dir=folder,prefix='.labelimg-agent-')
@@ -429,21 +530,31 @@ class AgentQueue:
         try:
             fmt, classes = self.ctx['format'], self.ctx['classes']
             count = len(boxes)
-            write_boxes(tmp,r['image'],r['w'],r['h'],classes,json.loads(j['allowed']),
-                        fmt,boxes,fragment=edit is not None)
+            allowed = json.loads(j['allowed'])
+            write_boxes(tmp,r['image'],r['w'],r['h'],classes,allowed,fmt,boxes,fragment=partial)
             unchanged = False
-            if edit is not None:
+            stats = None
+            if partial:
                 with open(target,'rb') as stream:
                     original = stream.read()
                 if hashlib.sha256(original).hexdigest() != guard['digest']:
                     raise ValueError('Existing label changed while preparing the edit')
                 with open(tmp,'rb') as stream:
                     new = stream.read() if boxes else b''
-                if fmt == 'xml':
+                if patch is not None:
+                    targets, additions = patch
+                    if fmt == 'xml':
+                        merged, count, stats = patch_xml(original, new, classes, allowed, targets, additions)
+                    else:
+                        merged, count, stats = patch_yolo(original, new, fmt, classes, allowed, targets, additions)
+                elif fmt == 'xml':
                     merged, kept = merge_xml(original,new,{classes[i] for i in edit})
                 else:
                     merged, kept = merge_yolo(original,new,fmt,edit)
-                count += kept
+                if edit is not None:
+                    count += kept
+                    if not edit:
+                        stats = (0, len(boxes), 0)  # An append (including no change) is unambiguous.
                 outcome = 'annotated' if count else 'empty'
                 unchanged = merged == original
                 with open(tmp,'wb') as stream:
@@ -452,9 +563,25 @@ class AgentQueue:
                 raise ValueError('Image changed while validating boxes')
             if guard and not unchanged:
                 self.backup_label(r, target, guard['digest'])
+            before = None
+            if guard:
+                with open(target, 'rb') as stream:
+                    before = stream.read()
+                if hashlib.sha256(before).hexdigest() != guard['digest']:
+                    raise ValueError('Label changed while preparing history')
+            with open(tmp, 'rb') as stream:
+                after = stream.read()
             with self.db:
+                if before != after:
+                    self.db.execute("""INSERT OR REPLACE INTO task_changes
+                        (job,seq,before_data,after_data,saved_stamp) VALUES(?,?,?,?,?)""",
+                        (job, r['seq'], before, after, stamp(tmp)))
                 self.db.execute("UPDATE frame SET state='writing',expected=?,outcome=? WHERE job=? AND token=?",
                                 (digest(tmp),outcome,job,token))
+                self.db.execute('DELETE FROM task_rework_frame_stats WHERE job=? AND seq=?', (job, r['seq']))
+                if stats is not None:
+                    self.db.execute('INSERT INTO task_rework_frame_stats VALUES(?,?,?,?,?)',
+                                    (job, r['seq'], *stats))
             if not self.label_writable(r, guard):
                 raise ValueError('Label appeared or changed while saving')
             if unchanged:

@@ -30,6 +30,14 @@ def natural_path_key(path):
 
 
 class CFileListModel(QStringListModel):
+    agentLocksChanged = pyqtSignal()
+    labelsChanged = pyqtSignal()
+
+    def reorder(self, paths):
+        records = dict(zip(self.stringList(), self.dispList))
+        self.dispList = [records[p] for p in paths]
+        super().setStringList(paths)
+
     def __init__(self, parent = None):
         super(CFileListModel, self).__init__(parent)
         
@@ -43,17 +51,23 @@ class CFileListModel(QStringListModel):
         locked = {self._pathKey(p) for p in paths}
         if locked == self._agentLocked and tooltip == self._agentLockText:
             return
+        locksChanged = locked != self._agentLocked
         self._agentLocked = locked
         self._agentLockText = tooltip
         if self.rowCount():
             self.dataChanged.emit(self.index(0),self.index(self.rowCount()-1),
                                   [Qt.DisplayRole,Qt.ForegroundRole,Qt.BackgroundRole,Qt.ToolTipRole])
+        if locksChanged:
+            self.agentLocksChanged.emit()
 
     def isAgentLockedPath(self,path):
         return bool(path) and bool(self._agentLocked) and self._pathKey(path) in self._agentLocked
 
     def isAgentLocked(self,index):
         return index.isValid() and self.isAgentLockedPath(super().data(index,Qt.EditRole))
+
+    def hasAgentLocks(self):
+        return bool(self._agentLocked)
 
     def flags(self,index):
         flags=super().flags(index)
@@ -178,6 +192,7 @@ class CFileListModel(QStringListModel):
         self._flaggedPaths = {
             self._pathKey(path) for path in paths if isinstance(path, str)}
         if self.rowCount():
+            self.labelsChanged.emit()
             self.dataChanged.emit(
                 self.index(0), self.index(self.rowCount() - 1),
                 [Qt.BackgroundRole, Qt.ToolTipRole])
@@ -213,6 +228,7 @@ class CFileListModel(QStringListModel):
             self._flaggedPaths.add(key)
         else:
             self._flaggedPaths.discard(key)
+        self.labelsChanged.emit()
         self.dataChanged.emit(
             index, index, [Qt.BackgroundRole, Qt.ToolTipRole])
         return True
@@ -273,6 +289,7 @@ class CFileListModel(QStringListModel):
                 info[2] = True
                 self.dispList[index.row()] = info
                 self.dataChanged.emit(index, index, [Qt.DisplayRole, Qt.BackgroundRole])
+                self.labelsChanged.emit()
                 return True
 
         return super(CFileListModel, self).setData(index, value, role)
@@ -311,6 +328,11 @@ class CFileItemEditDelegate(QStyledItemDelegate):
 
 
 class CFileView(QListView):
+    deleteSequence = 'Del'
+
+    def isDeleteKey(self, event):
+        from PyQt5.QtGui import QKeySequence
+        return self.deleteSequence and QKeySequence(int(event.modifiers()) | event.key()) == QKeySequence(self.deleteSequence)
     deleteImageRequested = pyqtSignal()
 
     def __init__(self, parent = None):
@@ -320,14 +342,22 @@ class CFileView(QListView):
         self._pendingCenter = False
         self._dragOrigin = None
         self._dragAnchor = None
+        self._dragAnchorOffset = 0
+        self._dragPointer = None
+        self._dragging = False
         self._dragSelection = None
         self._dragAdd = False
         self._band = QRubberBand(QRubberBand.Rectangle,self.viewport())
+        self._band.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._dragScrollTimer = QTimer(self, interval=35)
+        self._dragScrollTimer.timeout.connect(self._scrollFileDrag)
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setEditTriggers(QAbstractItemView.NoEditTriggers)
         
         model = CFileListModel(self)
         self.setModel(model)
+        model.modelAboutToBeReset.connect(self._finishFileDrag)
+        self.verticalScrollBar().valueChanged.connect(self._trackFileDragScroll)
         disable_ime_for_shortcuts(self)
 
         delegate = CFileItemEditDelegate(self)
@@ -363,7 +393,8 @@ class CFileView(QListView):
             super().mouseReleaseEvent(event)
             return
         index = self.indexAt(self._dragOrigin)
-        dragged = self._band.isVisible() or (
+        self._dragScrollTimer.stop()
+        dragged = self._dragging or (
             (event.pos()-self._dragOrigin).manhattanLength() >= QApplication.startDragDistance())
         modifiers=event.modifiers()
         if dragged:
@@ -376,70 +407,141 @@ class CFileView(QListView):
                 sm.select(index,QItemSelectionModel.Toggle)
             else:
                 sm.setCurrentIndex(index,QItemSelectionModel.ClearAndSelect)
-        self._band.hide()
-        self._dragOrigin=self._dragAnchor=self._dragSelection=None
-        self._leftPressActive=False
-        if self._pendingCenter:
-            self._pendingCenter=False
+        recenter = self._pendingCenter and not dragged
+        self._finishFileDrag()
+        if recenter:
             self.centerCurrentRow(self.currentIndex())
         self.setFocus(Qt.MouseFocusReason)
         event.accept()
 
     def selectRowsBetween(self,first,last,add=False):
         model=self.model()
-        selection=QItemSelection()
-        begin=None
-        for row in range(min(first,last),max(first,last)+2):
-            idx=model.index(row)
-            selectable=row<=max(first,last) and bool(idx.flags() & Qt.ItemIsSelectable)
-            if selectable and begin is None:
-                begin=idx
-            elif not selectable and begin is not None:
-                selection.select(begin,model.index(row-1))
-                begin=None
-        sm=self.selectionModel()
-        if add and self._dragSelection is not None:
-            sm.select(self._dragSelection,QItemSelectionModel.ClearAndSelect)
-            sm.select(selection,QItemSelectionModel.Select)
+        first, last = sorted((first, last))
+        selection = QItemSelection()
+        if not model.hasAgentLocks() and not getattr(self, 'filtered', False):
+            selection.select(model.index(first), model.index(last))
         else:
-            sm.select(selection,QItemSelectionModel.ClearAndSelect)
+            begin = None
+            for row in range(first, last + 2):
+                idx = model.index(row)
+                selectable = row <= last and not self.isRowHidden(row) and bool(idx.flags() & Qt.ItemIsSelectable)
+                if selectable and begin is None:
+                    begin = idx
+                elif not selectable and begin is not None:
+                    selection.select(begin, model.index(row - 1))
+                    begin = None
+        if add and self._dragSelection is not None:
+            selection.merge(self._dragSelection, QItemSelectionModel.Select)
+        self.selectionModel().select(selection, QItemSelectionModel.ClearAndSelect)
 
     def rowAtVertical(self,pos):
-        if not self.model().rowCount():
+        model = self.model()
+        if not model.rowCount():
             return None
-        point=QPoint(self.viewport().rect().center().x(),
-                     max(0,min(self.viewport().height()-1,pos.y())))
-        index=self.indexAt(point)
-        return index.row() if index.isValid() else self.model().rowCount()-1
+        viewport = self.viewport().rect()
+        x = viewport.center().x()
+        y = max(0, min(viewport.bottom(), pos.y()))
+        index = self.indexAt(QPoint(x, y))
+        if index.isValid():
+            return index.row()
+        last = model.index(model.rowCount() - 1)
+        last_rect = self.visualRect(last)
+        if last_rect.isValid() and last_rect.bottom() < y:
+            return last.row()
+        # Scroll-per-item can leave a blank strip below the last visible row
+        # while there are still more rows below. Don't jump to the whole list.
+        for distance in range(1, max(y, viewport.bottom() - y) + 1):
+            for nearby in (y - distance, y + distance):
+                if 0 <= nearby <= viewport.bottom():
+                    index = self.indexAt(QPoint(x, nearby))
+                    if index.isValid():
+                        return index.row()
+        return None
 
     def updateRubberSelection(self,pos):
         row=self.rowAtVertical(pos)
         if self._dragAnchor is not None and row is not None:
             self.selectRowsBetween(self._dragAnchor,row,self._dragAdd)
-        self._band.setGeometry(QRect(self._dragOrigin,pos).normalized())
+        start = QPoint(self._dragOrigin)
+        if self._dragAnchor is not None:
+            item = self.visualRect(self.model().index(self._dragAnchor))
+            if item.isValid():
+                start.setY(item.top() + self._dragAnchorOffset)
+        # The anchor sticks to the starting image, even after it scrolls off-screen.
+        self._band.setGeometry(QRect(start, pos).normalized().intersected(self.viewport().rect()))
         self._band.show()
+
+    def _fileDragScrollStep(self):
+        if not self._dragging or self._dragPointer is None or self._dragAnchor is None:
+            return 0
+        height = self.viewport().height()
+        edge = min(28, height // 3)
+        y = self._dragPointer.y()
+        bar = self.verticalScrollBar()
+        if edge and y < edge and bar.value() > bar.minimum():
+            direction, depth = -1, edge - y
+        elif edge and y >= height - edge and bar.value() < bar.maximum():
+            direction, depth = 1, y - (height - edge) + 1
+        else:
+            return 0
+        step = min(36, depth) if self.verticalScrollMode() == QAbstractItemView.ScrollPerPixel else (1 if depth < edge // 2 else 2)
+        return direction * step
+
+    def _scrollFileDrag(self):
+        step = self._fileDragScrollStep()
+        if not step:
+            self._dragScrollTimer.stop()
+            return
+        bar = self.verticalScrollBar()
+        bar.setValue(bar.value() + step)
+
+    def _trackFileDragScroll(self, _value):
+        if self._dragging and self._dragPointer is not None:
+            self.updateRubberSelection(self._dragPointer)
+
+    def _finishFileDrag(self):
+        self._dragScrollTimer.stop()
+        self._band.hide()
+        self._dragOrigin = self._dragAnchor = self._dragPointer = self._dragSelection = None
+        self._dragging = self._leftPressActive = self._pendingCenter = False
 
     def mouseMoveEvent(self,event):
         if self._dragOrigin is not None:
-            if (self._band.isVisible() or
+            self._dragPointer = QPoint(event.pos())
+            if (self._dragging or
                     (event.pos()-self._dragOrigin).manhattanLength()>=QApplication.startDragDistance()):
-                self.updateRubberSelection(event.pos())
+                self._dragging = True
+                self.updateRubberSelection(self._dragPointer)
+                if self._fileDragScrollStep():
+                    if not self._dragScrollTimer.isActive():
+                        self._dragScrollTimer.start()
+                else:
+                    self._dragScrollTimer.stop()
             event.accept()
             return
         super().mouseMoveEvent(event)
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.UngrabMouse and getattr(self, '_dragOrigin', None) is not None:
+            self._finishFileDrag()
+        return super().viewportEvent(event)
+
+    def hideEvent(self, event):
+        self._finishFileDrag()
+        super().hideEvent(event)
 
     def event(self, event):
         # The main window also uses Delete for removing selected boxes.  Claim
         # the shortcut only while File List itself has focus so the two
         # operations never conflict.
         if (event.type() == QEvent.ShortcutOverride and
-                event.key() == Qt.Key_Delete):
+                self.isDeleteKey(event)):
             event.accept()
             return True
         return super(CFileView, self).event(event)
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Delete and self.currentIndex().isValid():
+        if self.isDeleteKey(event) and self.currentIndex().isValid():
             event.accept()
             self.deleteImageRequested.emit()
             return
@@ -452,10 +554,13 @@ class CFileView(QListView):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
+            self._finishFileDrag()
             self._leftPressActive=True
-            self._pendingCenter=False
             self._dragOrigin=event.pos()
             self._dragAnchor=self.rowAtVertical(event.pos())
+            if self._dragAnchor is not None:
+                index = self.model().index(self._dragAnchor)
+                self._dragAnchorOffset = event.pos().y() - self.visualRect(index).top()
             self._dragAdd=bool(event.modifiers() & Qt.ControlModifier)
             self._dragSelection=self.selectionModel().selection() if self._dragAdd else None
             self.setFocus(Qt.MouseFocusReason)

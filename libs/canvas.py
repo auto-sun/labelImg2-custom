@@ -6,6 +6,7 @@ from PyQt5.QtCore import *
 from PyQt5.QtWidgets import *
 
 from .shape import Shape
+from .label_layout import LabelLayout
 from .lib import distance
 from libs.labelFile import LabelFile
 from .shortcut_input import disable_ime_for_shortcuts
@@ -1266,6 +1267,7 @@ class Canvas(QWidget):
 
         p.drawPixmap(0, 0, self.pixmap)
         Shape.scale = self.scale
+        label_layout = LabelLayout(QRectF(self.pixmap.rect()), p.worldTransform())
         for shape in self.shapes:
             if (shape.selected or not self._hideBackround) and self.isVisible(shape):
                 if (shape.isRotated and not self.hideRotated) or (not shape.isRotated and not self.hideNormal):
@@ -1273,10 +1275,11 @@ class Canvas(QWidget):
                     shape.highlightCorner = (
                         shape.alwaysShowCorner or shape.selected or
                         shape is self.hShape)
-                    shape.paint(p)
+                    shape.paint(p, label_layout)
                 elif self.showCenter:
                     shape.fill = shape.selected or shape == self.hShape
                     shape.paintNormalCenter(p) #shape.paint(p)
+        label_layout.paint(p)
         if self.current:
             self.current.paint(p)
             self.line.paint(p)
@@ -1559,7 +1562,15 @@ class Canvas(QWidget):
 
     def keyPressEvent(self, ev):
         key = ev.key()
-        if (ev.modifiers() & Qt.ControlModifier and
+        if hasattr(self, 'operationKeys'):
+            combo = int(ev.modifiers() & ~Qt.KeypadModifier) | key
+            if combo in self.operationKeys:
+                key = self.operationKeys[combo]
+            elif key in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_Z,
+                          Qt.Key_X, Qt.Key_C, Qt.Key_V, Qt.Key_F, Qt.Key_N, Qt.Key_B):
+                ev.ignore()
+                return
+        elif (ev.modifiers() & Qt.ControlModifier and
                 key in (Qt.Key_Z, Qt.Key_X, Qt.Key_C, Qt.Key_V)):
             ev.ignore()
             return

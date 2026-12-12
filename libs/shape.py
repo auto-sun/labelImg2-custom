@@ -19,6 +19,7 @@ DEFAULT_HVERTEX_FILL_COLOR = QColor(255, 0, 0)
 
 class Shape(object):
     P_SQUARE, P_ROUND = range(2)
+    LABEL_POINTS = 10.5
 
     MOVE_VERTEX, NEAR_VERTEX = range(2)
 
@@ -114,7 +115,7 @@ class Shape(object):
     def setOpen(self):
         self._closed = False
 
-    def paint(self, painter):
+    def paint(self, painter, layout=None):
         if self.points:
             color = self.select_line_color if self.selected else self.line_color
             pen = QPen(color)
@@ -152,7 +153,10 @@ class Shape(object):
                     min_y = min(min_y, point.y())
                 if min_x != sys.maxsize and min_y != sys.maxsize:
                     font = QFont()
-                    font.setPointSizeF(20/self.scale) # TODO : max
+                    # The normal label pass draws in widget coordinates. An
+                    # in-progress shape without a layout still uses image space.
+                    font.setPointSizeF(self.LABEL_POINTS if layout is not None
+                                       else self.LABEL_POINTS / self.scale)
                     font.setBold(False)
                     painter.setFont(font)
                     label_text = str(self.label or '').strip()
@@ -161,7 +165,9 @@ class Shape(object):
                         label_text = ('%s (%s)' % (label_text, extra_text)
                                       if label_text else extra_text)
                     painter.setPen(QColor(255,0,0))
-                    if label_text:
+                    if layout is not None and label_text:
+                        layout.add(painter, QPointF(min_x, min_y), label_text)
+                    elif label_text:
                         baseline = max(min_y, QFontMetricsF(font).ascent())
                         painter.drawText(int(min_x), int(baseline), label_text)
                     painter.setPen(pen)

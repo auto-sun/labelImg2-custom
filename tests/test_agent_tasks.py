@@ -896,7 +896,8 @@ class AgentTests(unittest.TestCase):
                     proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
                     self.assertEqual({'start_task','task_status','submit_and_next','preview_box',
                                       'list_images','inspect_image','request_rework','start_rework',
-                                      'edit_labels_and_next','list_tasks','claim_task','current_task_image'},
+                                      'edit_labels_and_next','patch_labels_and_next',
+                                      'list_tasks','claim_task','current_task_image'},
                                      {t['name'] for t in rpc('tools/list',{})['tools']})
                     page=json.loads(tool('list_images',limit=2,unlabeled_only=True)[0]['text'])
                     names=[item['image'] for item in page['images']]
@@ -913,14 +914,24 @@ class AgentTests(unittest.TestCase):
                         blocks=tool('submit_and_next',**ids,outcome='annotated',boxes=[self.box])
                     self.assertTrue(json.loads(blocks[0]['text'])['complete'])
                     self.assertEqual(2,json.loads(tool('task_status')[0]['text'])['annotated'])
-                    rework=tool('request_rework',task_id=ids['task_id'],images=[names[0]],
-                                instructions='Add a missed box and preserve the existing one')
+                    rework=tool('request_rework',task_id=ids['task_id'],images=names,
+                                instructions='Add a missed box, then correct a class on the next image')
                     meta=json.loads(rework[0]['text'])
                     self.assertEqual(1,len(meta['previous_annotations']))
                     ids={k:meta[k] for k in ('task_id','image_revision','image_token')}
                     edited=tool('edit_labels_and_next',**ids,mode='append',boxes=[dict(self.box,cx=70)])
-                    self.assertTrue(json.loads(edited[0]['text'])['complete'])
+                    next_image=json.loads(edited[0]['text'])
+                    self.assertEqual(names[1],next_image['image'])
+                    next_ids={k:next_image[k] for k in ('task_id','image_revision','image_token')}
+                    box_id=next_image['previous_annotations'][0]['box_id']
+                    corrected=tool('patch_labels_and_next',**next_ids,operations=[
+                        dict(op='update',box_id=box_id,class_id=0)])
+                    done=json.loads(corrected[0]['text'])
+                    self.assertTrue(done['complete'])
+                    self.assertEqual(dict(modified=1,added=1,deleted=0,unclassified_images=0),
+                                     done['rework_stats'])
                     self.assertEqual(2,len((self.labels/'0.txt').read_bytes().splitlines()))
+                    self.assertTrue((self.labels/'1.txt').read_bytes().startswith(b'0 '))
                 except Exception as exc:
                     errors.append(exc)
                 finally:

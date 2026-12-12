@@ -130,6 +130,80 @@ class DeleteImageTests(unittest.TestCase):
         self.assertTrue(w.fileModel.isFlagged(w.fileModel.index(1)))
         self.assertEqual(w.fileModel.flaggedPaths(),w.settings[labelImg.SETTING_FLAGGED_IMAGES])
 
+    def test_file_selection_count_tracks_multiple_rows_but_not_focus(self):
+        window = self.window
+        window.show()
+        self.app.processEvents()
+        countLabel = window.fileSelectionCountLabel
+        self.assertEqual(1, len(window.filesm.selectedIndexes()))
+        self.assertFalse(countLabel.isVisible() and countLabel.text())
+
+        second = window.fileModel.index(1)
+        window.filesm.select(second, QItemSelectionModel.Select)
+        self.app.processEvents()
+        expected = window.agentSession.tr_ui('Selected {count} image(s)').format(count=2)
+        self.assertTrue(countLabel.isVisible())
+        self.assertEqual(expected, countLabel.text())
+
+        def inspectMenu(*_):
+            self.assertTrue(countLabel.isVisible())
+            self.assertEqual(expected, countLabel.text())
+
+        position = window.fileListView.visualRect(second).center()
+        with mock.patch.object(window.fileListContextMenu, 'exec_', side_effect=inspectMenu) as menu:
+            window.showFileListContextMenu(position)
+        menu.assert_called_once()
+        self.assertTrue(countLabel.isVisible())
+        self.assertEqual(expected, countLabel.text())
+
+        window.filesm.select(second, QItemSelectionModel.Deselect)
+        self.assertFalse(countLabel.isVisible() and countLabel.text())
+        window.filesm.clearSelection()
+        self.assertTrue(window.filesm.currentIndex().isValid())
+        self.assertFalse(window.filesm.selectedIndexes())
+        self.assertFalse(countLabel.isVisible() and countLabel.text())
+
+    def test_file_selection_count_shows_one_only_while_right_click_menu_is_open(self):
+        window = self.window
+        window.show()
+        self.app.processEvents()
+        countLabel = window.fileSelectionCountLabel
+        expected = window.agentSession.tr_ui('Selected {count} image(s)').format(count=1)
+
+        def inspectMenu(*_):
+            self.assertTrue(countLabel.isVisible())
+            self.assertEqual(expected, countLabel.text())
+
+        # Cover both the image with focus and an image that is not yet selected.
+        for row in range(2):
+            with self.subTest(row=row):
+                index = window.fileModel.index(row)
+                self.assertFalse(countLabel.isVisible() and countLabel.text())
+                position = window.fileListView.visualRect(index).center()
+                with mock.patch.object(window.fileListContextMenu, 'exec_', side_effect=inspectMenu) as menu:
+                    window.showFileListContextMenu(position)
+                menu.assert_called_once()
+                self.assertEqual([index], window.filesm.selectedIndexes())
+                self.assertFalse(countLabel.isVisible() and countLabel.text())
+
+    def test_file_selection_count_excludes_rows_locked_by_agent(self):
+        window = self.window
+        window.show()
+        self.app.processEvents()
+        second = window.fileModel.index(1)
+        window.filesm.select(second, QItemSelectionModel.Select)
+        self.app.processEvents()
+        countLabel = window.fileSelectionCountLabel
+        self.assertTrue(countLabel.isVisible())
+
+        window.fileModel.setAgentLockedPaths([self.secondImage], 'MCP')
+        self.app.processEvents()
+        self.assertFalse(countLabel.isVisible() and countLabel.text())
+        with mock.patch.object(window.fileListContextMenu, 'exec_') as menu:
+            window.showFileListContextMenu(window.fileListView.visualRect(second).center())
+        menu.assert_not_called()
+        self.assertFalse(countLabel.isVisible() and countLabel.text())
+
     def test_batch_recycles_only_selected_paths_and_keeps_current_manual_edit(self):
         w=self.window
         third=self.createImage('three.jpg')

@@ -5,11 +5,13 @@ import unittest
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
-from PyQt5.QtCore import QPointF, Qt
+from PyQt5.QtCore import QPointF, QRectF, Qt
+from PyQt5.QtGui import QImage, QPainter
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
 import labelImg
+from libs.label_layout import LabelLayout
 from libs.shape import Shape
 
 
@@ -80,6 +82,36 @@ class PaintLabelsTests(unittest.TestCase):
         painter = RecordingPainter()
         shape.paint(painter)
         self.assertEqual([], painter.texts)
+
+    def test_small_labels_keep_their_display_size_when_panned_and_zoomed(self):
+        shape = make_shape()
+        original = [QPointF(point) for point in shape.points]
+        for ratio in (1, 1.25, 1.5, 2):
+            sizes = set()
+            for zoom in (.25, .46, 1, 2, 5):
+                image = QImage(640, 480, QImage.Format_RGB32)
+                image.setDevicePixelRatio(ratio)
+                image.fill(Qt.white)
+                painter = QPainter(image)
+                try:
+                    painter.translate(18, 21)
+                    painter.scale(zoom, zoom)
+                    transform = painter.worldTransform()
+                    layout = LabelLayout(QRectF(0, 0, 1360, 835), transform)
+                    shape.scale = zoom
+                    shape.paint(painter, layout)
+                    anchor, rect, text, font, _ = layout.pending[0]
+                    self.assertEqual(transform.map(original[0]), anchor)
+                    self.assertEqual('person', text)
+                    self.assertEqual(10.5, font.pointSizeF())
+                    self.assertTrue(layout.area.contains(rect))
+                    sizes.add((rect.width(), rect.height()))
+                    layout.paint(painter)
+                    self.assertEqual(transform, painter.worldTransform())
+                    self.assertEqual(original, shape.points)
+                finally:
+                    painter.end()
+            self.assertEqual(1, len(sizes))
 
     def test_label_at_top_edge_stays_inside_canvas(self):
         shape = Shape(label='person', paintLabel=True)

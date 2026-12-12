@@ -14,7 +14,8 @@ from PyQt5.QtGui import QImageReader
 from PyQt5.QtNetwork import QLocalServer
 from PyQt5.QtWidgets import QAction, QApplication, QLabel, QMessageBox, QPushButton
 
-from .agent_mcp import TOOLS, endpoint
+from .agent_mcp import SUBMISSION_TOOLS, TOOLS, endpoint
+from .agent_image_timing import AgentImageClock
 from .agent_review import ReviewDocument
 from .agent_task_registry import TaskRegistry
 from .agent_tasks import (AgentQueue, AgentTaskClock, box_geometry, canonical, exists_label, inside,
@@ -65,6 +66,8 @@ class AgentSession(QObject):
         self.monitor.review.saved.connect(self.review_saved)
         self.monitor.setAttribute(Qt.WA_ShowWithoutActivating,True)
         self.task_clock = AgentTaskClock()
+        self.image_clock = None
+        self._legacy_rework_stats = None
         self.timing_timer = QTimer(self, interval=1000, timerType=Qt.CoarseTimer)
         self.timing_timer.timeout.connect(self.refresh_timing)
         self.monitor_button=QPushButton('Agent Task Window')
@@ -82,7 +85,10 @@ class AgentSession(QObject):
         return translate(text,self.w.languageManager.language)
 
     def refresh_timing(self):
-        self.monitor.setTiming(self.task_clock.elapsed, self.task_clock.average, self.tr_ui)
+        average_image = self.image_clock.average if self.image_clock is not None else None
+        self.monitor.setTiming(self.task_clock.elapsed, self.task_clock.average, self.tr_ui,
+                               average_image=average_image)
+        self.monitor.setReworkStats(self._legacy_rework_stats, self.tr_ui)
 
     def checkpoint_timing(self):
         if self.queue is not None and self.task_clock.job is not None:
@@ -94,6 +100,8 @@ class AgentSession(QObject):
 
     def pause_timing(self):
         self.timing_timer.stop()
+        if self.image_clock is not None:
+            self.image_clock.pause()
         if self.task_clock.running:
             self.task_clock.pause()
             self.checkpoint_timing()
@@ -176,6 +184,8 @@ class AgentSession(QObject):
         self.stop_button.show()
         self.monitor_button.show()
         self.task_clock.reset()
+        self.image_clock = None
+        self._legacy_rework_stats = None
         self.update_monitor('Waiting for a task')
 
     def stop(self):
@@ -319,6 +329,7 @@ class AgentSession(QObject):
         row = self.row_for(path)
         if row >= 0:
             self.w.fileModel.updateAnnotationCount(row, path, count)
+            self.w.fileModel.labelsChanged.emit()
             self.w.updateLabelStatistics()
 
     def stage_selection(self, paths, rework=False):
@@ -352,6 +363,8 @@ class AgentSession(QObject):
             self.staged.update(available)
             self.staged_rework.update(guards)
             self.task_clock.reset()
+            self.image_clock = None
+            self._legacy_rework_stats = {} if rework else None
             self.displayed_job=None
             self.monitor.setFiles(self.relative(path) for path in self.staged)
             self.sync_reservations()
@@ -568,6 +581,9 @@ class AgentSession(QObject):
 
     def begin_active_task(self, frames, claimed, show):
         self.task_clock.start(self.active, self.queue.load_timing(self.active))
+        if self.image_clock is None or self.image_clock.job != self.active:
+            self.image_clock = AgentImageClock(self.queue, self.active)
+        self._legacy_rework_stats = None
         if not self.timing_timer.isActive():
             self.timing_timer.start()
         self.claimed=claimed
@@ -673,6 +689,8 @@ class AgentSession(QObject):
                 return self.content(info)
             job=args.get('task_id') or self.active or q.latest()
             info=q.summary(job) if job else {}
+            if 'rework_id' in info:
+                info['rework_stats'] = q.rework_stats(job)
             queued=[task for task in registry.list() if task['state']=='queued']
             ready=sum(q.summary(task['task_id'],details=False)['remaining'] for task in queued)
             info.update(classes=q.ctx['classes'],format=q.ctx['format'],active=bool(job and job==self.active),
@@ -680,7 +698,7 @@ class AgentSession(QObject):
                         staged_mode='rework' if self.staged_rework else 'annotation' if self.staged
                         else queued[0]['kind'] if len(queued)==1 else None)
             return self.content(info)
-        if meta and name in ('preview_box','submit_and_next','edit_labels_and_next'):
+        if meta and (name == 'preview_box' or name in SUBMISSION_TOOLS):
             return managed.dispatch(name,args,owner)
         if name=='start_task' and args.get('resume_task_id') and registry.get(args['resume_task_id']):
             if len(args)!=1:
@@ -761,14 +779,22 @@ class AgentSession(QObject):
             count = self.monitor.preview.showBox(slot,label,points)
             return self.content(dict(box_id=slot, preview_count=count, saved=False))
         boxes=args.get('boxes',[])
-        if name == 'edit_labels_and_next':
-            count=q.submit_edit(job,token,args['mode'],boxes,args.get('class_ids'))
+        if name == 'patch_labels_and_next':
+            count = q.submit_patch(job, token, args['operations'])
+            saved = count is not None
+        elif name == 'edit_labels_and_next':
+            count=q.submit_edit(job,token,args['mode'],boxes,args.get('class_ids'),args.get('class_names'))
             saved=count is not None
         else:
             saved=q.submit(job,token,args['outcome'],boxes,args.get('reason',''))
             count=len(boxes)
         if saved:
-            self.task_clock.record_submission(len(boxes))
+            units = len(boxes)
+            if name == 'patch_labels_and_next':
+                units = sum((q.rework_frame_stats(job, r['seq']) or {}).values())
+            self.task_clock.record_submission(units)
+            if self.image_clock is not None:
+                self.image_clock.record_submission(token)
             self.checkpoint_timing()
         self.monitor.preview.clearBoxes()
         self.issued=None
@@ -777,6 +803,7 @@ class AgentSession(QObject):
             self.mark_review(row)
         elif saved:
             self.w.fileModel.updateAnnotationCount(row,r['image'],count)
+            self.w.fileModel.labelsChanged.emit()
             self.w.updateLabelStatistics()
         return self.deliver()
 
@@ -837,6 +864,9 @@ class AgentSession(QObject):
         progress='%d/%d' % (summary['total']-summary['remaining'],summary['total'])
         self.progress.setText('MCP: '+progress)
         reworking='rework_id' in summary
+        self._legacy_rework_stats = q.rework_stats(job) if reworking else None
+        if reworking:
+            summary['rework_stats'] = self._legacy_rework_stats
         self.update_monitor('Agent rework in progress' if reworking else 'Agent annotation in progress',progress)
         if r is None:
             self.pause_timing()
@@ -882,6 +912,8 @@ class AgentSession(QObject):
         self.update_task_rows(r['seq'])
         q.issue(r,width,height,signature)
         self.issued=(job,r['token'],revision,signature)
+        if self.image_clock is not None:
+            self.image_clock.issue(r['token'])
         task=q.job(job)
         info=dict(task_id=job,image_token=r['token'],image_revision=revision,
                   image=self.relative(path),width=width,height=height,
@@ -893,7 +925,7 @@ class AgentSession(QObject):
                   instructions=task['rules'],remaining=summary['remaining'])
         info.update(previous)
         if previous:
-            info['label_submission'] = ('Use edit_labels_and_next for partial rework, or submit_and_next '
+            info['label_submission'] = ('Use patch_labels_and_next for individual edits, or submit_and_next '
                                         'with all final boxes only for full replacement. Use review if unsure.')
         if reworking:
             info.update(rework_id=summary['rework_id'],source_task_id=summary['source_task_id'])

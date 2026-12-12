@@ -8,6 +8,7 @@ from .agent_review import AgentReviewEditor
 from .ui_geometry import (available_screen_geometry, reachable_window_title, recover_window_frame,
                           screen_work_areas, squashed_task_window)
 from .window_motion import MotionDialog
+from .label_layout import LabelLayout
 from .windows_window_placement import windows_window_placement
 
 
@@ -17,6 +18,38 @@ def format_duration(seconds, tenths=False):
     minutes, seconds = divmod(remainder, 60)
     text = '%02d:%02d:%02d' % (hours, minutes, seconds)
     return '%s.%d' % (text, tenth) if tenths else text
+
+
+def task_timing_text(elapsed, average_box, average_image, tr, separator='\n'):
+    def average_text(seconds):
+        return format_duration(seconds, tenths=True) if seconds is not None else '—'
+
+    return separator.join((
+        tr('Total elapsed: {time}').format(time=format_duration(elapsed)),
+        tr('Average per image: {time}').format(time=average_text(average_image)),
+        tr('Average per box: {time}').format(time=average_text(average_box)),
+    ))
+
+
+def update_rework_stats_label(label, stats, tr, separator='\n'):
+    if stats is None:
+        label.hide()
+        label.clear()
+        label.setToolTip('')
+        return
+    lines = [tr(key).format(count=stats.get(field, 0)) for key, field in (
+        ('Modified boxes: {count}', 'modified'),
+        ('Added boxes: {count}', 'added'),
+        ('Deleted boxes: {count}', 'deleted'),
+    )]
+    text = separator.join(lines)
+    unclassified = stats.get('unclassified_images', 0)
+    if unclassified:
+        text += '\n' + tr('Unclassified edits: {count} image(s)').format(count=unclassified)
+    if label.text() != text:
+        label.setText(text)
+    label.setToolTip(tr('Unclassified edits are not included in the box counts above.') if unclassified else '')
+    label.show()
 
 
 class AgentPreview(QWidget):
@@ -52,13 +85,15 @@ class AgentPreview(QWidget):
                          (self.height() - height * scale) / 2)
         painter.drawImage(QRectF(origin.x(), origin.y(), width * scale, height * scale), self.image)
         pen = QPen(QColor('#4cf1f4'), 2, Qt.DashLine)
+        layout = LabelLayout(QRectF(origin.x(), origin.y(), width * scale, height * scale))
         for slot, (label, points) in self.boxes.items():
             polygon = QPolygonF([origin + QPointF(x * scale, y * scale) for x, y in points])
             painter.setPen(pen)
             painter.drawPolygon(polygon)
             point = polygon.boundingRect().topLeft()
             painter.setPen(QColor('#4cf1f4'))
-            painter.drawText(point + QPointF(3, 14), '#%d %s' % (slot, label))
+            layout.add(painter, point, '#%d %s' % (slot, label))
+        layout.paint(painter)
 
 
 class AgentTaskWindow(MotionDialog):
@@ -87,6 +122,11 @@ class AgentTaskWindow(MotionDialog):
         self.timing.setTextFormat(Qt.PlainText)
         self.timing.setWordWrap(True)
         self.timing.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.rework_stats = QLabel()
+        self.rework_stats.setTextFormat(Qt.PlainText)
+        self.rework_stats.setWordWrap(True)
+        self.rework_stats.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.rework_stats.hide()
         self.files = QListWidget()
         self.files.setUniformItemSizes(True)
         self.files.setSelectionMode(QListWidget.SingleSelection)
@@ -121,6 +161,7 @@ class AgentTaskWindow(MotionDialog):
         main = QVBoxLayout(self)
         main.addWidget(self.title)
         main.addWidget(self.timing)
+        main.addWidget(self.rework_stats)
         main.addWidget(splitter, 1)
         self.review_hint = QLabel()
         self.review_hint.setTextFormat(Qt.PlainText)
@@ -162,13 +203,13 @@ class AgentTaskWindow(MotionDialog):
         self.reviewClosed.emit()
         return True
 
-    def setTiming(self, elapsed, average, translate):
-        total_text = translate('Total elapsed: {time}').format(time=format_duration(elapsed))
-        avg_text = translate('Average per box: {time}').format(
-            time=format_duration(average, tenths=True) if average is not None else '—')
-        text = total_text + '   ·   ' + avg_text
+    def setTiming(self, elapsed, average, translate, *, average_image=None):
+        text = task_timing_text(elapsed, average, average_image, translate, separator='   ·   ')
         if self.timing.text() != text:
             self.timing.setText(text)
+
+    def setReworkStats(self, stats, tr):
+        update_rework_stats_label(self.rework_stats, stats, tr, separator='   ·   ')
 
     def _prepareForRecovery(self):
         animator = self.animator()

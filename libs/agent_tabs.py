@@ -3,17 +3,17 @@ from collections import Counter
 from os.path import basename
 
 from PyQt5.QtCore import QSize, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QIcon, QPainter, QPixmap
+from PyQt5.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap
 from PyQt5.QtWidgets import (
     QAbstractScrollArea, QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
-    QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSizePolicy,
+    QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QShortcut, QSizePolicy,
     QSplitter, QStackedWidget, QTabBar, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .agent_review import AgentReviewEditor
 from .agent_image_picker import TaskImagePicker
-from .agent_window import AgentPreview, format_duration
+from .agent_window import AgentPreview, task_timing_text, update_rework_stats_label, format_duration
 from .lib import generateColorByText, newIcon
 
 
@@ -258,7 +258,22 @@ class TaskTabWorkspace(QWidget):
 
     def setTaskMenu(self, entries):
         self._menu_entries = list(entries)
+        for meta in self._menu_entries:
+            self.setTaskState(meta)
         self._update_menu_title()
+
+    def setTaskState(self, meta, delayed=False):
+        index = self._index(meta['task_id'])
+        if index < 1:
+            return
+        state = 'delayed' if delayed else meta['state']
+        symbol, color = {'running': ('▶', '#1266b1'), 'paused': ('Ⅱ', '#a56006'),
+                         'complete': ('✓', '#167440'), 'delayed': ('⚠', '#b53831'),
+                         'stopped': ('■', '#6b7280')}.get(state, ('○', '#596780'))
+        self.tabbar.setTabText(index, symbol + ' ' + meta['name'].replace('&', '&&'))
+        self.tabbar.setTabTextColor(index, QColor(color))
+        self.tabbar.setTabToolTip(index, meta['name'] + ' · ' +
+                                  self.tr_ui(TASK_STATE.get(state, 'No recent response')))
 
     def _update_menu_title(self):
         count = sum(entry['state'] in OPEN_TASK_STATES for entry in self._menu_entries)
@@ -314,11 +329,17 @@ class _TaskPreview(AgentPreview):
 
     def showBox(self, slot, label, points):
         count = super().showBox(slot, label, points)
-        self.labelsChanged.emit()
+        if self.isVisible() or count == 1 or not getattr(self, 'throttle', False):
+            self.labelsChanged.emit()
         return count
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.labelsChanged.emit()
 
 
 class _TaskReviewEditor(AgentReviewEditor):
+    TASK_SHORTCUTS = True
     labelsChanged = pyqtSignal()
 
     def update_controls(self):
@@ -328,6 +349,7 @@ class _TaskReviewEditor(AgentReviewEditor):
 
 class TaskTabPage(QWidget):
     reviewRequested = pyqtSignal(int)
+    editRequested = pyqtSignal(int, bool)
     browseRequested = pyqtSignal(int, bool)
     reviewClosed = pyqtSignal()
     stopRequested = pyqtSignal()
@@ -346,7 +368,7 @@ class TaskTabPage(QWidget):
         self._active_row = None
         self._status_meta = {}
         self._status_summary = {}
-        self._timing_values = (0, None)
+        self._timing_values = (0, None, None)
         self._label_signature = None
         self._translated_frame_text = None
         self.title = plain_label()
@@ -356,10 +378,10 @@ class TaskTabPage(QWidget):
         self.badge = plain_label()
         self.badge.setObjectName('taskStatusBadge')
         self.progress = QProgressBar()
-        self.progress.setTextVisible(False)
+        self.progress.setTextVisible(True)
         self.progress.setMaximumWidth(135)
         self.progress.setMinimumWidth(45)
-        self.progress.setFixedHeight(8)
+        self.progress.setFixedHeight(max(18, self.fontMetrics().height()+3))
         self.stop = QPushButton()
         self.stop.setAutoDefault(False)
         self.stop.clicked.connect(self.stopRequested)
@@ -369,6 +391,9 @@ class TaskTabPage(QWidget):
         self.append_button = QPushButton()
         self.append_button.setAutoDefault(False)
         self.append_button.clicked.connect(self.appendRequested)
+        self.edit_image_button = QPushButton()
+        self.edit_image_button.setAutoDefault(False)
+        self.edit_image_button.clicked.connect(lambda: self.edit_current())
         header = QWidget()
         header.setObjectName('taskHeader')
         controls = QHBoxLayout(header)
@@ -376,6 +401,7 @@ class TaskTabPage(QWidget):
         controls.addWidget(self.title, 1)
         controls.addWidget(self.badge)
         controls.addWidget(self.progress)
+        controls.addWidget(self.edit_image_button)
         controls.addWidget(self.append_button)
         controls.addWidget(self.stop)
         controls.addWidget(self.reopen)
@@ -427,7 +453,30 @@ class TaskTabPage(QWidget):
         self.timing = plain_label()
         self.timing.setWordWrap(True)
         self.stats = plain_label()
+        self.activity = plain_label()
+        self.activity.setWordWrap(True)
         self.stats.setWordWrap(True)
+        self.rework_stats = plain_label()
+        self.rework_stats.setWordWrap(True)
+        self.rework_stats.hide()
+        self.more = QToolButton()
+        self.more.setText('⋯')
+        self.more.setPopupMode(QToolButton.InstantPopup)
+        menu = QMenu(self.more)
+        self.compare_action = menu.addAction('Compare changes')
+        self.report_action = menu.addAction('Export report')
+        self.more.setMenu(menu)
+        controls.addWidget(self.more)
+        self.prev_image_button = QToolButton()
+        self.next_image_button = QToolButton()
+        self.prev_image_button.setIcon(newIcon('previous.svg'))
+        self.next_image_button.setIcon(newIcon('next.svg'))
+        self.prev_image_button.clicked.connect(lambda: self.navigate(-1))
+        self.next_image_button.clicked.connect(lambda: self.navigate(1))
+        file_controls = QHBoxLayout()
+        file_controls.addWidget(self.file_heading, 1)
+        file_controls.addWidget(self.prev_image_button)
+        file_controls.addWidget(self.next_image_button)
         sidebar = QWidget()
         sidebar.setMinimumWidth(155)
         panel = QVBoxLayout(sidebar)
@@ -438,7 +487,9 @@ class TaskTabPage(QWidget):
         panel.addWidget(self.stat_heading)
         panel.addWidget(self.stats)
         panel.addWidget(self.timing)
-        panel.addWidget(self.file_heading)
+        panel.addWidget(self.activity)
+        panel.addWidget(self.rework_stats)
+        panel.addLayout(file_controls)
         panel.addWidget(self.files, 4)
         split = QSplitter(Qt.Horizontal)
         split.setChildrenCollapsible(False)
@@ -457,6 +508,69 @@ class TaskTabPage(QWidget):
         self.browse.labelsChanged.connect(self._update_labels)
         self.review.labelsChanged.connect(self._update_labels)
         self.views.currentChanged.connect(self._update_labels)
+        # Keep letter navigation out of the category selector, where A/D
+        # are valid initials. Canvas arrows already nudge a selected box.
+        read_only = (self.preview, self.browse, self.files, self.labels, self)
+        for widget in read_only:
+            widget.setFocusPolicy(Qt.StrongFocus)
+            for key, fn in (('Up', lambda: self.navigate(-1)),
+                            ('Down', lambda: self.navigate(1)),
+                            ('E', lambda: self.edit_current(draw=True))):
+                self._bind_key(widget, key, fn, repeat=key != 'E')
+        for widget in read_only + (self.review.canvas,):
+            self._bind_key(widget, 'A', lambda: self.navigate(-1))
+            self._bind_key(widget, 'D', lambda: self.navigate(1))
+        self.review.canvas.imageNavigationRequested.connect(self.navigate)
+        self._update_navigation()
+
+    @staticmethod
+    def _bind_key(widget, key, fn, *, repeat=True):
+        shortcut = QShortcut(QKeySequence(key), widget)
+        shortcut.setProperty('operationKey', key)
+        shortcut.setContext(Qt.WidgetShortcut)
+        shortcut.setAutoRepeat(repeat)
+        shortcut.activated.connect(fn)
+
+    def displayed_row(self):
+        if self._review_row is not None:
+            return self._review_row
+        return self._browse_row if self._browse_row is not None else self._active_row
+
+    def edit_current(self, *, draw=False):
+        row = self.displayed_row()
+        if row is not None:
+            self.editRequested.emit(row, draw)
+
+    def navigate(self, offset):
+        shown = self.displayed_row()
+        row = 0 if shown is None else shown + offset
+        item = self.files.item(row) if 0 <= row < self.files.count() else None
+        if item is None:
+            return
+        if self._review_row is not None and row != self._active_row:
+            self.reviewRequested.emit(row)
+            self._select_displayed_row()
+        else:
+            self.requestReview(item)
+        actual = self.files.currentItem()
+        if actual is not None:
+            self.files.scrollToItem(actual)
+        self.focusActiveView()
+
+    def focusActiveView(self):
+        current = self.views.currentWidget()
+        if current is self.review:
+            self.review.canvas.setFocus(Qt.OtherFocusReason)
+        elif current is self.browser:
+            self.browse.setFocus(Qt.OtherFocusReason)
+        else:
+            self.preview.setFocus(Qt.OtherFocusReason)
+
+    def _update_navigation(self):
+        row = self.displayed_row()
+        self.edit_image_button.setEnabled(row is not None and self._review_row is None)
+        self.prev_image_button.setEnabled(row is not None and row > 0)
+        self.next_image_button.setEnabled((row if row is not None else -1) + 1 < len(self._paths))
 
     def _update_labels(self, *_):
         # Review may be open while the agent produces a new live preview.
@@ -498,6 +612,7 @@ class TaskTabPage(QWidget):
         self.files.addItems(names)
         for row in range(start, len(self._paths)):
             self._paint_frame(row, self.files.item(row), 'pending', self.tr_ui)
+        self._update_navigation()
 
     def updateRows(self, frames, active_seq, tr):
         old_row = self._active_row
@@ -511,6 +626,7 @@ class TaskTabPage(QWidget):
             if item is not None:
                 self._paint_frame(row, item, frame['state'], tr)
         self._active_row = active_seq
+        self._update_navigation()
         item = self.files.item(active_seq) if active_seq is not None else None
         self.browse_live.setVisible(item is not None and self.preview.image is not None)
         if item is not None:
@@ -546,9 +662,9 @@ class TaskTabPage(QWidget):
         self._select_displayed_row()
 
     def _select_displayed_row(self):
-        row = self._review_row if self._review_row is not None else self._browse_row
-        row = self._active_row if row is None else row
+        row = self.displayed_row()
         self.files.setCurrentRow(row if row is not None else -1)
+        self._update_navigation()
 
     def openDefaultPreview(self):
         if (self._paths and self._review_row is None and self._browse_row is None
@@ -606,12 +722,24 @@ class TaskTabPage(QWidget):
             self.reviewClosed.emit()
         return True
 
-    def setTiming(self, elapsed, average, tr):
-        self._timing_values = elapsed, average
-        text = tr('Total elapsed: {time}').format(time=format_duration(elapsed))
-        avg = tr('Average per box: {time}').format(
-            time=format_duration(average, tenths=True) if average is not None else '—')
-        self.timing.setText(text + '\n' + avg)
+    def setTiming(self, elapsed, average, tr, *, average_image=None):
+        self._timing_values = elapsed, average, average_image
+        text = task_timing_text(elapsed, average, average_image, tr)
+        if self.timing.text() != text:
+            self.timing.setText(text)
+
+    def setActivity(self, last, delayed):
+        tr = self.tr_ui
+        summary = self._status_summary
+        left = summary.get('remaining', 0)
+        avg = self._timing_values[2]
+        eta = format_duration(avg * left) if avg is not None and left else '—'
+        status = tr('Remaining: {n} · ETA: {eta}').format(n=left, eta=eta)
+        if last:
+            status += '\n' + tr('Last response: {time}').format(time=last)
+        self.activity.setText(status)
+        if self._status_meta.get('state') == 'running':
+            self.badge.setText(tr('No recent response' if delayed else TASK_STATE['running']))
 
     def setStatus(self, metadata, summary, tr):
         self.tr_ui = tr
@@ -637,9 +765,16 @@ class TaskTabPage(QWidget):
         self.progress.setRange(0, max(total, 1))
         self.progress.setValue(max(0, done))
         self.stop.setText(tr('Stop this task'))
+        self.more.setToolTip(tr('Compare changes') + ' / ' + tr('Export report'))
+        self.compare_action.setText(tr('Compare changes'))
+        self.report_action.setText(tr('Export report'))
         self.stop.setEnabled(state in ('queued', 'running', 'paused'))
         self.append_button.setText(tr('Add images'))
         self.append_button.setEnabled(state in ('queued', 'running', 'paused'))
+        self.edit_image_button.setText(tr('Edit this image'))
+        self.edit_image_button.setToolTip(tr('Edit this image (E to draw)'))
+        self.prev_image_button.setToolTip(tr('Open Prev (A / Up Arrow)'))
+        self.next_image_button.setToolTip(tr('Open Next (D / Down Arrow)'))
         self.browse_live.setText(tr('Back to live preview'))
         self.reopen.setText(tr('Make available to claim'))
         self.reopen.setVisible(state in ('stopped', 'paused') and done < total)
@@ -647,6 +782,12 @@ class TaskTabPage(QWidget):
         self.file_heading.setText(tr('Task files'))
         self.stat_heading.setText(tr('Label Statistics'))
         self.stats.setText(tr('Images processed: {done}/{total}').format(done=done, total=total))
+        detail = tr('Needs review') + ': ' + str(summary.get('review_count', 0))
+        if metadata.get('kind') == 'rework':
+            detail += ' · ' + tr('Checked unchanged') + ': ' + str(summary.get('unchanged', 0))
+        self.stats.setText(self.stats.text() + ' · ' + detail)
+        rework_stats = (summary.get('rework_stats') or {}) if metadata.get('kind') == 'rework' else None
+        update_rework_stats_label(self.rework_stats, rework_stats, tr)
         self.review.translate(tr)
         self._update_labels()
 
@@ -654,7 +795,8 @@ class TaskTabPage(QWidget):
         self._label_signature = None
         if self._status_meta:
             self.setStatus(self._status_meta, self._status_summary, tr)
-        self.setTiming(*self._timing_values, tr)
+        elapsed, average_box, average_image = self._timing_values
+        self.setTiming(elapsed, average_box, tr, average_image=average_image)
         known_text = tuple(tr(key) for key in FRAME_STATE.values())
         if self._translated_frame_text != known_text:
             self._translated_frame_text = known_text

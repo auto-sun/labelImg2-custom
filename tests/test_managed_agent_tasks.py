@@ -17,6 +17,7 @@ from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QMessageBox, QTabBar
 
 import labelImg
+from libs.agent_image_timing import AgentImageClock
 from libs.agent_tabs import AddAgentTaskImagesDialog, CreateAgentTaskDialog
 from libs.agent_tasks import AgentQueue
 from test_delete_image import MemorySettings
@@ -78,6 +79,62 @@ class ManagedAgentTests(unittest.TestCase):
     @staticmethod
     def credentials(frame):
         return {key:frame[key] for key in ('task_id','image_token','image_revision')}
+
+    def test_single_box_patch_stats_and_image_average_survive_a_submission_retry(self):
+        self.label(2).write_bytes(self.ORIGINAL + b'0 0.4 0.1 0.6 0.1 0.6 0.3 0.4 0.3\n')
+        self.label(3).write_bytes(self.ORIGINAL)
+        clock = [100.0]
+        with patch('libs.managed_agent_tasks.AgentImageClock',
+                   side_effect=lambda q, job: AgentImageClock(q, job, now=lambda: clock[0])):
+            job = self.make('Precise patch', 'rework', 2, 3)
+        run = self.hub.runs[job]
+        first = self.call('claim_task', self.OWNER_A, task_id=job)
+        self.assertEqual([1, 2], [b['box_id'] for b in first['previous_annotations']])
+        ops = [{'op': 'update', 'box_id': 1, 'class_id': 1},
+               {'op': 'delete', 'box_id': 2}, {'op': 'add', 'box': self.BOX}]
+        clock[0] += 14
+        second = self.call('patch_labels_and_next', self.OWNER_A, operations=ops,
+                           **self.credentials(first))
+        self.assertEqual('3.png', second['image'])
+        self.assertAlmostEqual(14, run.image_clock.average)
+        first_save = self.label(2).read_bytes()
+        clock[0] += 3
+        retry = self.call('patch_labels_and_next', self.OWNER_A, operations=ops,
+                          **self.credentials(first))
+        self.assertEqual(second['image_revision'], retry['image_revision'])
+        self.assertEqual(first_save, self.label(2).read_bytes())
+        self.assertEqual(1, run.image_clock.submitted_images)
+        clock[0] += 3
+        done = self.call('patch_labels_and_next', self.OWNER_A, operations=[],
+                         **self.credentials(second))
+        self.assertTrue(done['complete'])
+        self.assertEqual(self.ORIGINAL, self.label(3).read_bytes())
+        self.assertEqual(dict(modified=1, added=1, deleted=1, unclassified_images=0), done['rework_stats'])
+        self.assertAlmostEqual(10, run.image_clock.average)
+        self.assertIn('00:00:10.0', run.page.timing.text())
+
+    def test_annotation_average_counts_review_and_empty_but_excludes_manual_wait(self):
+        clock = [100.0]
+        with patch('libs.managed_agent_tasks.AgentImageClock',
+                   side_effect=lambda q, job: AgentImageClock(q, job, now=lambda: clock[0])):
+            job = self.make('Average annotation time', 'annotation', 2, 3)
+        run = self.hub.runs[job]
+        first = self.call('claim_task', self.OWNER_A, task_id=job)
+        self.assertTrue(self.hub.review_frame(job, 1))
+        clock[0] += 4
+        pending = self.call('submit_and_next', self.OWNER_A, outcome='review', reason='uncertain',
+                            **self.credentials(first))
+        self.assertTrue(pending['manual_edit'])
+        self.assertAlmostEqual(4, run.image_clock.average)
+        clock[0] += 120
+        self.assertTrue(run.page.closeReview())
+        second = self.call('current_task_image', self.OWNER_A, task_id=job)
+        clock[0] += 10
+        done = self.call('submit_and_next', self.OWNER_A, outcome='empty', **self.credentials(second))
+        self.assertTrue(done['complete'])
+        self.assertNotIn('rework_stats', done)
+        self.assertAlmostEqual(7, run.image_clock.average)
+        self.assertIn('00:00:07.0', run.page.timing.text())
 
     def test_tabs_keep_the_main_dock_compact_and_restore_its_size(self):
         self.window.resize(1280,800)

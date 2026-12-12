@@ -28,6 +28,7 @@ def newAction(parent, text, slot=None, shortcut=None, icon=None,
               tip=None, checkable=False, enabled=True):
     """Create a new action and assign callbacks, shortcuts, etc."""
     a = QAction(text, parent)
+    a.setProperty('operationId', text)
     if icon is not None:
         a.setIcon(newIcon(icon))
     if shortcut is not None:

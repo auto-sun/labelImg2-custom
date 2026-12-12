@@ -27,6 +27,10 @@ from libs.constants import *
 from libs.version import __version__
 from libs.lib import struct, newAction, newIcon, addActions, fmtShortcut, generateColorByText
 from libs.settings import Settings
+from libs.edit_memory import EditMemory, revision
+from libs.operation_keys import OperationKeys
+from libs.file_filters import FileFilters
+from libs.project_io import ProjectReads, scan_images
 from libs.shape import Shape, DEFAULT_LINE_COLOR, DEFAULT_FILL_COLOR
 from libs.canvas import Canvas
 from libs.zoomWidget import ZoomWidget
@@ -158,6 +162,7 @@ class MainWindow(QMainWindow, WindowMixin):
         self._shapeClipboardSourceFile = None
         self._shapeClipboardIsCut = False
         self._undoStack = []
+        self.editMemory = EditMemory(self, self.writeRecovery, 'main')
         self._undoPendingSnapshot = None
         self._undoRestoring = False
         self._singleAutoAnnotationUndoContext = None
@@ -180,6 +185,7 @@ class MainWindow(QMainWindow, WindowMixin):
         self.autoAnnotationExistingCount = 0
         self.autoAnnotationMode = None
         self.annotationScanTimer = QTimer(self)
+        self.reads = ProjectReads()
         self.annotationScanTimer.setInterval(0)
         self.annotationScanTimer.timeout.connect(
             self.processAnnotationScanBatch)
@@ -285,6 +291,7 @@ class MainWindow(QMainWindow, WindowMixin):
 
 
         filelistLayout = QVBoxLayout()
+        filelistLayout.setSpacing(0)
         filelistLayout.setContentsMargins(0, 0, 0, 0)
 
         self.prevButton = QToolButton()
@@ -301,8 +308,21 @@ class MainWindow(QMainWindow, WindowMixin):
         self.controlButtonsLayout.addWidget(self.nextButton)
         self.controlButtonsLayout.addWidget(self.playButton)
         self.controlButtonsLayout.addWidget(self.refreshButton)
+        self.fileSelectionCountLabel = QLabel()
+        self.fileSelectionCountLabel.setObjectName('fileSelectionCountLabel')
+        self.fileSelectionCountLabel.hide()
+        self.controlButtonsLayout.addWidget(self.fileSelectionCountLabel, 0, Qt.AlignVCenter)
+        self._fileSelectionMenuOpen = False
+        self.filesm.selectionChanged.connect(self.updateFileSelectionCount)
+        self.fileModel.modelReset.connect(self.updateFileSelectionCount)
+        self.fileModel.agentLocksChanged.connect(self.updateFileSelectionCount)
 
         filelistLayout.addLayout(self.controlButtonsLayout)
+        self.fileFilters = FileFilters(self)
+        self.fileListPanel = filelistLayout
+        self.filterCompact = False
+        filelistLayout.addWidget(self.fileFilters)
+        self.fileModel.labelsChanged.connect(self.fileFilters.invalidate)
 
         filelistLayout.addWidget(self.fileListView)
         fileListContainer = QWidget()
@@ -664,6 +684,7 @@ class MainWindow(QMainWindow, WindowMixin):
             labelList=labelMenu)
 
         self.fileListContextMenu = QMenu(self.fileListView)
+        self.fileListContextMenu.aboutToHide.connect(self.endFileSelectionMenu)
         addActions(self.fileListContextMenu, (flagImage, deleteImage))
         self.fileListView.setContextMenuPolicy(Qt.CustomContextMenu)
         self.fileListView.customContextMenuRequested.connect(
@@ -787,6 +808,7 @@ class MainWindow(QMainWindow, WindowMixin):
             boxTypeControl, create, createSo, createRo, copy, delete, None,
             zoomIn, zoom, zoomOut, zoomOrg, fitWindow, fitWidth)
 
+        self.operationKeys = OperationKeys(self)
         self.setLabelShortcutMappings(
             self.labelShortcutMappings, persist=False,
             discardInvalid=True)
@@ -895,6 +917,7 @@ class MainWindow(QMainWindow, WindowMixin):
         self.interfaceAnimationsAction.toggled.connect(self.windowMotion.setEnabled)
         self.menus.settings.addAction(self.interfaceAnimationsAction)
         self.agentSession = AgentSession(self)
+        self.operationKeys.apply_to(self)
         self.releaseTour = ReleaseTourController(self,settings,__version__)
         self.newFeaturesAction=QAction('New Features Guide',self)
         self.newFeaturesAction.triggered.connect(self.releaseTour.show)
@@ -905,6 +928,7 @@ class MainWindow(QMainWindow, WindowMixin):
         self.autoTourAction.toggled.connect(self.releaseTour.setAutomatic)
         self.menus.settings.addAction(self.autoTourAction)
         self.languageManager.apply()
+        self.fileFilters.translate()
         apply_workspace_style(self)
         self.updateDockViewMinimums()
         self.displayGuard = MainWindowDisplayGuard(self, self.refreshDisplayLayout)
@@ -1179,6 +1203,25 @@ class MainWindow(QMainWindow, WindowMixin):
             self.actions.undo.setEnabled(
                 bool(self.filePath and self._undoStack))
 
+    def editRevision(self):
+        if self.filePath and os.path.isfile(self.filePath):
+            return revision(self.filePath, self.annotationBasePathForImage(self.filePath),
+                            self.annotationFormat, self.predefinedClasses)
+
+    def writeRecovery(self):
+        if self.dirty and not self._undoRestoring:
+            self.editMemory.write(self.canvas.shapes, self.back_sample)
+
+    def restoreImageHistory(self):
+        self._undoStack = self.editMemory.enter(self.editRevision())
+        self.updateUndoAction()
+        draft = self.editMemory.recover(self, self.agentSession.tr_ui)
+        if draft and not self.fileModel.isAgentLockedPath(self.filePath):
+            previous = self.captureUndoSnapshot()
+            recovered = dict(previous, shapes=draft[0], selected=[], visible=[], back_sample=draft[1])
+            self._undoStack.extend([previous, recovered])
+            self.undoLastOperation()
+
     def resetUndoHistory(self):
         self._undoStack = []
         self._undoPendingSnapshot = None
@@ -1249,6 +1292,8 @@ class MainWindow(QMainWindow, WindowMixin):
             return False
 
         snapshot = self._undoStack.pop()
+        prior_session_count = sum(int(s.sessionCreated) for s in self.canvas.shapes)
+        self.editMemory.schedule()
         self._undoRestoring = True
         try:
             if self.canvas.drawing() or self.canvas.continueDrawing():
@@ -1277,8 +1322,8 @@ class MainWindow(QMainWindow, WindowMixin):
                         if 0 <= index < len(shapes)]
             self.canvas._setSelectedShapes(selected)
             self.back_sample = bool(snapshot['back_sample'])
-            self.sessionLabelCount = int(snapshot.get(
-                'session_label_count', self.sessionLabelCount))
+            self.sessionLabelCount = max(0, self.sessionLabelCount + sum(
+                int(s.sessionCreated) for s in shapes) - prior_session_count)
 
             for actionItem in self.actions.onShapesPresent:
                 actionItem.setEnabled(bool(shapes))
@@ -1300,6 +1345,7 @@ class MainWindow(QMainWindow, WindowMixin):
     def setDirty(self):
         self.finishUndoOperation()
         self.dirty = True
+        self.editMemory.schedule()
         self.actions.save.setEnabled(True)
         self.rememberCurrentSessionShapes()
         self.updateLabelStatistics()
@@ -1307,6 +1353,7 @@ class MainWindow(QMainWindow, WindowMixin):
     def setCanvasDirty(self):
         """Mark an in-progress canvas gesture dirty; commit on release."""
         self.dirty = True
+        self.editMemory.schedule()
         self.actions.save.setEnabled(True)
         self.updateLabelStatistics()
 
@@ -1353,6 +1400,7 @@ class MainWindow(QMainWindow, WindowMixin):
 
     def resetState(self, showWelcome=True):
         self._pendingLabelShortcut = None
+        self.editMemory.leave(self._undoStack if not self.dirty else [], self.editRevision())
         self.rememberCurrentSessionShapes()
         self.resetUndoHistory()
         self.labelList.clearLabels()
@@ -1616,9 +1664,11 @@ class MainWindow(QMainWindow, WindowMixin):
         for code, action in self.languageActions.items():
             action.setChecked(code == language)
         self.languageManager.apply(language)
+        self.updateFileSelectionCount()
         if hasattr(self, 'agentSession'):
             self.agentSession.update_monitor()
             self.agentSession.managed.translate()
+            self.fileFilters.translate()
         self.statusBar().showMessage(
             LANGUAGES[language][0], 3000)
         return True
@@ -1711,6 +1761,26 @@ class MainWindow(QMainWindow, WindowMixin):
             action.triggered.connect(partial(self.loadRecent, f))
             menu.addAction(action)
 
+    def selectedAvailableFileIndexes(self):
+        return [index for index in self.filesm.selectedIndexes()
+                if not self.fileModel.isAgentLocked(index) and not self.fileListView.isRowHidden(index.row())]
+
+    def updateFileSelectionCount(self, *_):
+        count = len(self.selectedAvailableFileIndexes())
+        # A current row is normally selected just to support keyboard navigation.
+        show = count > 1 or (count == 1 and self._fileSelectionMenuOpen)
+        language = self.languageManager.language if hasattr(self, 'languageManager') else 'en'
+        text = translateUi('Selected {count} image(s)', language).format(count=count) if show else ''
+        label = self.fileSelectionCountLabel
+        if label.text() != text:
+            label.setText(text)
+        label.setVisible(show)
+
+    def endFileSelectionMenu(self):
+        if self._fileSelectionMenuOpen:
+            self._fileSelectionMenuOpen = False
+            self.updateFileSelectionCount()
+
     def showFileListContextMenu(self, position):
         """Open the image menu for the row that was right-clicked."""
         index = self.fileListView.indexAt(position)
@@ -1727,8 +1797,7 @@ class MainWindow(QMainWindow, WindowMixin):
                 self._suppressFileListCenter = False
         if not self.filesm.isSelected(index):
             return
-        indexes=sorted((idx for idx in self.filesm.selectedIndexes()
-                        if not self.fileModel.isAgentLocked(idx)),key=lambda idx:idx.row())
+        indexes=sorted(self.selectedAvailableFileIndexes(),key=lambda idx:idx.row())
         paths=[self.fileModel.data(idx,Qt.EditRole) for idx in indexes]
         agent=self.agentSession
         add_task=QAction(agent.tr_ui('New agent task'),self)
@@ -1762,8 +1831,11 @@ class MainWindow(QMainWindow, WindowMixin):
             if not single:
                 self.fileListContextMenu.removeAction(self.actions.flagImage)
                 self.fileListContextMenu.removeAction(self.actions.deleteImage)
+            self._fileSelectionMenuOpen = True
+            self.updateFileSelectionCount()
             self.fileListContextMenu.exec_(QCursor.pos())
         finally:
+            self.endFileSelectionMenu()
             for item in [add_task]+batch_actions:
                 self.fileListContextMenu.removeAction(item)
                 item.deleteLater()
@@ -1909,6 +1981,8 @@ class MainWindow(QMainWindow, WindowMixin):
         self.classFileHistory = ClassFileDialog.normalizeHistory(
             [absolute] + list(historyPaths or self.classFileHistory))
         self.predefinedClasses = tuple(classNames)
+        self.fileFilters.invalidate()
+        self.fileFilters.translate()
         self.labelHist = classNames + existingLabels
         for label in self.labelHist:
             self.labelUsage.setdefault(label, {'count': 0, 'last': 0})
@@ -1960,41 +2034,7 @@ class MainWindow(QMainWindow, WindowMixin):
 
     def labelShortcutReservedKeys(self):
         """Collect menu, toolbar and direct canvas keyboard bindings."""
-        reserved = {}
-        customActions = set(self.labelShortcutActions)
-        for shortcutAction in self.findChildren(QAction):
-            if shortcutAction in customActions:
-                continue
-            description = shortcutAction.text().replace('&', '').replace(
-                '\n', ' ')
-            for sequence in shortcutAction.shortcuts():
-                shortcut = canonical_shortcut(sequence)
-                if shortcut:
-                    reserved.setdefault(shortcut, description)
-
-        reserved['Ctrl+Shift+L'] = 'Toggle box label visibility'
-        canvasKeys = (
-            (Qt.Key_Escape, u'取消当前画框/选择'),
-            (Qt.Key_Return, u'确认或编辑标签'),
-            (Qt.Key_Enter, u'确认或编辑标签'),
-            (Qt.Key_Up, u'向上移动框'),
-            (Qt.Key_Down, u'向下移动框'),
-            (Qt.Key_Z, u'旋转框'),
-            (Qt.Key_X, u'旋转框'),
-            (Qt.Key_C, u'旋转框'),
-            (Qt.Key_V, u'旋转框'),
-            (Qt.Key_F, u'旋转框 90°'),
-            (Qt.Key_R, u'显示/隐藏标注框'),
-            (Qt.Key_N, u'显示/隐藏普通框'),
-            (Qt.Key_B, u'显示/隐藏中心点'),
-            (Qt.Key_Tab, u'切换界面焦点'),
-            (Qt.Key_Backtab, u'切换界面焦点'),
-        )
-        for key, description in canvasKeys:
-            shortcut = canonical_shortcut(QKeySequence(key))
-            if shortcut:
-                reserved.setdefault(shortcut, description)
-        return reserved
+        return self.operationKeys.reserved()
 
     def setLabelShortcutMappings(self, mappings, persist=True,
                                  discardInvalid=False):
@@ -2212,10 +2252,17 @@ class MainWindow(QMainWindow, WindowMixin):
                 if self.dirty is True:
                     if len(self.canvas.shapes) > 0 or self.back_sample:
                         self.fileModel.setData(previous, len(self.canvas.shapes), Qt.BackgroundRole)
-                        self.saveFile()
+                        if not self.saveFile():
+                            with self.restoringFileRow():
+                                self.filesm.setCurrentIndex(previous, QItemSelectionModel.ClearAndSelect)
+                            return
                     else:
                         self.fileModel.setData(previous, None, Qt.BackgroundRole)
                         self.removeFile()
+                        if not os.path.exists(self.annotationPathWithExtension(
+                                self.annotationBasePathForImage(self.filePath))):
+                            self.setClean()
+                            self.editMemory.key = self.editRevision()
             else:
                 self.openAnnotationDirDialog()
                 return
@@ -2791,7 +2838,9 @@ class MainWindow(QMainWindow, WindowMixin):
             reader0.setAutoTransform(True)
             # transformation = reader0.transformation()
             # print(transformation)
-            image = reader0.read()
+            image = self.reads.take(unicodeFilePath)
+            if image is None:
+                image = reader0.read()
             if image.isNull():
                 error = reader0.errorString()
                 self.canvas.setEnabled(False)
@@ -2861,6 +2910,12 @@ class MainWindow(QMainWindow, WindowMixin):
                     self.saveFile()
 
             self.updateLabelStatistics()
+            self.restoreImageHistory()
+            row = self.filesm.currentIndex().row()
+            if row >= 0:
+                self.reads.prefetch([self.fileModel.index(i).data(Qt.EditRole)
+                                     for i in (row+1, row-1, row+2, row-2)
+                                     if 0 <= i < self.fileModel.rowCount()])
             self.canvas.setFocus(True)
             return True
         self.showWelcomePage()
@@ -2902,6 +2957,14 @@ class MainWindow(QMainWindow, WindowMixin):
         client_limit = min(self.height(), screen.availableGeometry().height()
                            if screen is not None else self.height())
         row.setCompact(client_limit <= 550)
+        if self.filterCompact != (client_limit <= 550):
+            self.filterCompact = client_limit <= 550
+            if self.filterCompact:
+                self.fileListPanel.removeWidget(self.fileFilters)
+                self.controlButtonsLayout.addWidget(self.fileFilters, 1)
+            else:
+                self.controlButtonsLayout.removeWidget(self.fileFilters)
+                self.fileListPanel.insertWidget(1, self.fileFilters)
 
     def refitDisplayCanvas(self):
         if self.isVisible() and not self.isMinimized() and self.scrollArea.isVisible():
@@ -3464,6 +3527,7 @@ class MainWindow(QMainWindow, WindowMixin):
             self._restartDiscardApproved = False
 
     def closeEvent(self, event):
+        self.reads.reset()
         self.annotationScanTimer.stop()
         self.annotationScanIterator = None
         self.annotationScanner = None
@@ -3484,6 +3548,10 @@ class MainWindow(QMainWindow, WindowMixin):
             event.ignore()
             return
         self.updateController.stop()
+        self.fileFilters.generation += 1
+        self.fileFilters.poll.stop()
+        self.fileFilters.defer.stop()
+        self.editMemory.clear_draft()
         self.releaseTour.timer.stop()
         self.windowMotion.finishAll()
         self.agentSession.stop()
@@ -3544,21 +3612,8 @@ class MainWindow(QMainWindow, WindowMixin):
             self.loadFile(filename)
 
     def scanAllImages(self, folderPath):
-        extensions = ['.%s' % fmt.data().decode("ascii").lower() for fmt in QImageReader.supportedImageFormats()]
-        images = []
-
-        for root, dirs, files in os.walk(folderPath):
-            for file in files:
-                if file.lower().endswith(tuple(extensions)):
-                    relativePath = os.path.join(root, file)
-                    path = os.path.abspath(relativePath)
-                    images.append(path)
-        def sort_key(path):
-            relativePath = os.path.relpath(path, folderPath)
-            return natural_path_key(relativePath)
-        counts = Counter(os.path.normcase(os.path.splitext(os.path.basename(p))[0]) for p in images)
-        self.uniqueImageStems = {stem for stem, count in counts.items() if count == 1}
-        return sorted(images, key=sort_key)
+        images, self.uniqueImageStems = scan_images(folderPath)
+        return images
 
     def annotationCandidatesForImage(self, imagePath):
         """Return existing labels newest-first, regardless of stale format."""
@@ -3683,9 +3738,9 @@ class MainWindow(QMainWindow, WindowMixin):
         """Read a few labels per event-loop turn to keep the GUI responsive."""
         self.annotationScanTimer.stop()
         paths = list(imagePaths or [])
-        self.annotationScanner = AnnotationScanner(
-            self.dirname, self.defaultSaveDir, self.annotationFormat,
-            pathResolver=self.annotationBasePathForImage)
+        self.reads.reset()
+        self.annotationScanner = ProjectReads.scanner(self)
+        self.annotationScanTimer.setInterval(10 if len(paths) > 128 else 0)
         if paths:
             self.annotationScanMode = 'images'
             self.annotationScanIterator = iter(enumerate(paths))
@@ -3704,6 +3759,25 @@ class MainWindow(QMainWindow, WindowMixin):
     def processAnnotationScanBatch(self):
         if self.annotationScanIterator is None or self.annotationScanner is None:
             self.annotationScanTimer.stop()
+            return
+
+        if self.annotationScanMode == 'images' and self.annotationScanTotal > 128:
+            from itertools import islice
+            future = self.reads.batch
+            if future is not None:
+                if not future.done():
+                    return
+                for row, path, count in future.result():
+                    self.annotationScanDone += 1
+                    if row < len(self.fileModel.dispList) and self.fileModel.dispList[row][1] == -1:
+                        self.fileModel.updateAnnotationCount(row, path, count)
+                self.reads.batch = None
+                self.updateLabelStatistics()
+            items = list(islice(self.annotationScanIterator, 128))
+            if items:
+                self.reads.scan_more(self.annotationScanner, items)
+            else:
+                self.finishAnnotationScan()
             return
 
         budget = QElapsedTimer()
@@ -4139,6 +4213,7 @@ class MainWindow(QMainWindow, WindowMixin):
         self.setClean()
         self.lastOpenDir = dirpath
         self.dirname = dirpath
+        self.fileFilters.reset()
         if dirpath in self.recentImageDirs:
             self.recentImageDirs.remove(dirpath)
         self.recentImageDirs.insert(0, dirpath)
@@ -4214,7 +4289,7 @@ class MainWindow(QMainWindow, WindowMixin):
     def availableFileIndex(self,row,step):
         while 0<=row<self.fileModel.rowCount():
             index=self.fileModel.index(row)
-            if not self.fileModel.isAgentLocked(index):
+            if not self.fileModel.isAgentLocked(index) and not self.fileListView.isRowHidden(row):
                 return index
             row+=step
         return QModelIndex()
@@ -4336,9 +4411,10 @@ class MainWindow(QMainWindow, WindowMixin):
             self, _value=False, requireConfirmation=True):
         """Delete the File List selection and all matching label formats."""
         selectedIndex = self.filesm.currentIndex()
-        if not selectedIndex.isValid() or self.fileModel.isAgentLocked(selectedIndex):
+        if (not selectedIndex.isValid() or self.fileModel.isAgentLocked(selectedIndex) or
+                self.fileListView.isRowHidden(selectedIndex.row())):
             return False
-        selected=self.filesm.selectedIndexes()
+        selected=self.selectedAvailableFileIndexes()
         if selected and selected!=[selectedIndex]:
             return False
         selectedPath = self.fileModel.data(selectedIndex, Qt.EditRole)
@@ -4693,6 +4769,8 @@ class MainWindow(QMainWindow, WindowMixin):
         self.loadedAnnotationFormat = self.annotationFormat
 
         self.setClean()
+        self.editMemory.clear_draft()
+        self.editMemory.key = self.editRevision()
         index = self.currentImageFileModelIndex()
         if index.isValid():
             self.fileModel.setData(
@@ -4918,6 +4996,10 @@ def get_main_app(argv=[]):
     """
     configure_application_display()
     app = QApplication(argv)
+    if sys.platform == 'win32':
+        # Qt 5 can pick an 18 pt legacy desktop font on mixed-DPI Windows
+        # even while the native menu uses the correct 9 pt UI font.
+        app.setFont(app.font('QMenuBar'))
     
     app.setApplicationName(__appname__)
     app.setWindowIcon(newIcon("tag-black-shape.svg"))

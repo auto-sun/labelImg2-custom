@@ -4,19 +4,23 @@ import math
 import os
 import sqlite3
 import uuid
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QLockFile, QObject, Qt, QTimer
 from PyQt5.QtGui import QImageReader
-from PyQt5.QtWidgets import QAction, QApplication, QDialog, QMessageBox, QToolBar
+from PyQt5.QtWidgets import QAction, QApplication, QDialog, QMessageBox, QToolBar, QSystemTrayIcon, QStyle
 
 from .agent_review import ReviewDocument
+from .agent_compare import ChangeDialog, export_report
+from .agent_mcp import SUBMISSION_TOOLS
+from .agent_image_timing import AgentImageClock
 from .agent_tabs import (AddAgentTaskImagesDialog, CreateAgentTaskDialog, OPEN_TASK_STATES,
                          TASK_STATE, TaskTabPage, TaskTabWorkspace)
 from .agent_task_registry import TaskRegistry
-from .agent_tasks import AgentTaskClock, box_geometry, canonical, exists_label, inside, stamp
+from .agent_tasks import AgentTaskClock, box_geometry, canonical, digest, exists_label, inside, stamp
 from .pascal_voc_io import PascalVocReader
 from .yolo_obb_io import YoloReader
 
@@ -25,9 +29,15 @@ from .yolo_obb_io import YoloReader
 class TaskRun:
     page: TaskTabPage
     clock: AgentTaskClock = field(default_factory=AgentTaskClock)
+    image_clock: AgentImageClock = None
     issued: tuple = None
     rendered: int = 0
     owner: str = None
+    last_response: float = 0
+    delayed: bool = False
+
+    def responded(self):
+        self.last_response = time.time()
 
 
 class ManagedAgentTasks(QObject):
@@ -58,6 +68,25 @@ class ManagedAgentTasks(QObject):
         self.w.fileModel.modelReset.connect(self.refresh_menu)
         self.tick = QTimer(self, interval=1000, timerType=Qt.CoarseTimer)
         self.tick.timeout.connect(self.refresh_clocks)
+        self.tray = None
+        self._warned_jobs = set()
+
+    def notify_completed(self, name):
+        message = self.s.tr_ui('Task complete')
+        self.w.statusBar().showMessage(f'{name} · {message}', 10000)
+        if (os.name != 'nt' or QApplication.platformName() != 'windows'
+                or not QSystemTrayIcon.isSystemTrayAvailable() or not QSystemTrayIcon.supportsMessages()):
+            return
+        if self.tray is None:
+            icon = self.w.windowIcon()
+            if icon.isNull():
+                icon = self.w.style().standardIcon(QStyle.SP_MessageBoxInformation)
+            self.tray = QSystemTrayIcon(icon, self)
+            self.tray_timer = QTimer(self, interval=30000, singleShot=True)
+            self.tray_timer.timeout.connect(self.tray.hide)
+        self.tray.show()
+        self.tray.showMessage('LabelImg2 · ' + message, name, QSystemTrayIcon.Information, 8000)
+        self.tray_timer.start()
 
     def switch_shortcuts(self, job):
         if job and not self._filter_active:
@@ -85,6 +114,8 @@ class ManagedAgentTasks(QObject):
                 if not sip.isdeleted(toolbar):
                     toolbar.setEnabled(was_enabled)
             self._main_toolbars.clear()
+        if job in self.runs:
+            self.runs[job].page.focusActiveView()
 
     def eventFilter(self, watched, event):
         if (event.type() == QEvent.Shortcut and self.tabs.activeTask and
@@ -102,6 +133,7 @@ class ManagedAgentTasks(QObject):
             for task in self.refresh_menu():
                 if not task.get('other_context') and task['state'] in OPEN_TASK_STATES:
                     self.tabs.addTaskTab(task['task_id'], task['name'])
+                    self.tabs.setTaskState(task)
             self.tick.start()
         return self.registry
 
@@ -143,12 +175,26 @@ class ManagedAgentTasks(QObject):
                 db = self.s.queue.db if self.s.queue is not None else None
                 items, reservations = TaskRegistry.ui_snapshot(ctx, db=db, path=self.s.task_database_path())
                 items.extend(self._other_context_blockers(reservations))
+                if db is None:
+                    interrupted = {item['task_id'] for item in items if item['state'] == 'running'}
+                    if interrupted - self._warned_jobs:
+                        lock = QLockFile(os.path.join(os.path.dirname(self.s.task_database_path()), 'agent.lock'))
+                        lock.setStaleLockTime(0)
+                        if lock.tryLock(0):
+                            lock.unlock()
+                            self._warned_jobs.update(interrupted)
+                            QTimer.singleShot(200, self.warn_interrupted)
             except (ValueError, OSError, sqlite3.Error):
                 # A project may be only partially configured, or a different
                 # process may briefly hold the database. Refresh on menu open.
                 pass
         self.tabs.setTaskMenu(items)
         return items
+
+    def warn_interrupted(self):
+        if self.s.queue is None and self.w.isVisible():
+            self.w.statusBar().showMessage(self.s.tr_ui(
+                'Interrupted tasks detected. Open Task list to resume or stop and release images.'), 30000)
 
     def _other_context_blockers(self, reservations):
         foreign = [row for row in reservations if not row['same_context']]
@@ -202,6 +248,12 @@ class ManagedAgentTasks(QObject):
                 return True
         return False
 
+    def _reserved_by_other_task(self, job, path, base):
+        path_key, base_key = self._canonical(path), self._canonical(base)
+        return any(self._canonical(image) == path_key or self._canonical(target) == base_key
+                   for owner, batch in self.reserved.items() if owner != job
+                   for image, target in batch.items())
+
     def legacy_conflict(self, path, base):
         paths = self.s.claimed | set(self.s.staged)
         legacy_review = self.s.monitor.review.doc
@@ -231,9 +283,13 @@ class ManagedAgentTasks(QObject):
                 self._validate_context()
             tasks, reservations = self._draft_snapshot(context)
             if paths is None:
-                indexes = sorted(self.w.filesm.selectedIndexes(), key=lambda index: index.row())
+                indexes = sorted(self.w.selectedAvailableFileIndexes(), key=lambda index: index.row())
                 paths = ([index.data(Qt.EditRole) for index in indexes]
-                         if len(indexes) > 1 else [self.w.filePath] if self.w.filePath else [])
+                         if indexes else [self.w.filePath] if self.w.filePath and
+                         not getattr(self.w.fileListView, 'filtered', False) else [])
+                if not paths and getattr(self.w.fileListView, 'filtered', False):
+                    self.warn('Select images in the file list first.')
+                    return
             paths = tuple(paths)
             catalog, disabled, transferable = self._picker_catalog(
                 context=context, reservations=reservations, transfer_selection=paths)
@@ -495,16 +551,22 @@ class ManagedAgentTasks(QObject):
         if job not in self.runs:
             q = self.s.queue
             page = TaskTabPage(self.tabs)
-            run = TaskRun(page)
+            page.preview.throttle = True
+            if hasattr(self.w, 'operationKeys'):
+                self.w.operationKeys.apply_to(page)
+            run = TaskRun(page, image_clock=AgentImageClock(q, job))
             self.runs[job] = run
             page.setFiles(self.s.relative(row['image']) for row in q.frames(job))
             page.browseRequested.connect(lambda seq, pin: self.browse_frame(job, seq, pin=pin))
             page.reviewRequested.connect(lambda seq: self.review_frame(job, seq))
+            page.editRequested.connect(lambda seq, draw: self.edit_frame(job, seq, draw))
             page.reviewClosed.connect(lambda: self.s.sync_reservations(relocate=False))
-            page.review.saved.connect(self.s.review_saved)
+            page.review.saved.connect(lambda path, count: self.review_saved(job, path, count))
             page.stopRequested.connect(lambda: self.confirm_stop(job))
             page.reopenRequested.connect(lambda: self.reopen_task(job))
             page.appendRequested.connect(lambda: self.show_append(job))
+            page.compare_action.triggered.connect(lambda: ChangeDialog(self, job).exec_())
+            page.report_action.triggered.connect(lambda: export_report(self, job))
             run.clock.start(job, q.load_timing(job))
             run.clock.pause()
             head = q.head(job)
@@ -524,11 +586,28 @@ class ManagedAgentTasks(QObject):
         run = self._runtime(job)
         self.tabs.showTask(job, meta['name'], run.page)
         self.render_status(job, run)
+        run.page.focusActiveView()
 
     def render_status(self, job, run):
-        run.page.setStatus(self.registry.get(job), self.s.queue.summary(job, details=False), self.s.tr_ui)
-        run.page.setTiming(run.clock.elapsed, run.clock.average, self.s.tr_ui)
+        meta = self.registry.get(job)
+        run.page.setStatus(meta, self.summary(meta, details=False), self.s.tr_ui)
+        run.page.setTiming(run.clock.elapsed, run.clock.average, self.s.tr_ui,
+                           average_image=run.image_clock.average)
         run.page.openDefaultPreview()
+        self.update_activity(run, force=True)
+
+    def update_activity(self, run, force=False):
+        meta = run.page._status_meta
+        if not meta:
+            return
+        delayed = bool(meta['state'] == 'running' and run.issued and run.last_response
+                       and time.time() - run.last_response > 180)
+        if delayed != run.delayed or force:
+            self.tabs.setTaskState(meta, delayed)
+            run.delayed = delayed
+        if force or run.page.isVisible():
+            last = time.strftime('%H:%M:%S', time.localtime(run.last_response)) if run.last_response else ''
+            run.page.setActivity(last, delayed)
 
     def render(self, job, run, current=None, end=None):
         end = (current if current is not None else 2147483647) if end is None else end
@@ -538,7 +617,11 @@ class ManagedAgentTasks(QObject):
 
     def refresh_clocks(self):
         for run in self.runs.values():
-            run.page.setTiming(run.clock.elapsed, run.clock.average, self.s.tr_ui)
+            self.update_activity(run)
+            if not run.page.isVisible():
+                continue
+            run.page.setTiming(run.clock.elapsed, run.clock.average, self.s.tr_ui,
+                               average_image=run.image_clock.average)
 
     def save_clock(self, job, run):
         try:
@@ -549,6 +632,7 @@ class ManagedAgentTasks(QObject):
 
     def pause_clock(self, job, run):
         run.clock.pause()
+        run.image_clock.pause()
         self.save_clock(job, run)
 
     def stop_task(self, job):
@@ -705,14 +789,14 @@ class ManagedAgentTasks(QObject):
         self.reservations_changed()
         self.refresh_menu()
 
-    def browse_frame(self, job, seq, *, pin=True):
+    def browse_frame(self, job, seq, *, pin=True, check_review=True):
         """Open any task frame read-only, without changing ownership or issuing a receipt."""
         q = self.s.queue
         run = self.runs.get(job)
         if q is None or run is None:
             return
         row = next(iter(q.frames(job, seq, seq + 1)), None)
-        if row is None or not run.page.review.can_leave():
+        if row is None or (check_review and not run.page.review.can_leave()):
             return
         try:
             image_reader = QImageReader(inside(row['image'], q.ctx['images']))
@@ -750,35 +834,88 @@ class ManagedAgentTasks(QObject):
             run.page.review_hint.setText(self.s.tr_ui('Could not open review: {error}').format(error=label_error))
             run.page.review_hint.show()
 
-    def review_frame(self, job, seq):
+    def edit_frame(self, job, seq, draw=False):
+        if not self.review_frame(job, seq, fallback=False):
+            return False
+        editor = self.runs[job].page.review
+        if draw:
+            editor.start_draw()
+        else:
+            editor.canvas.setFocus(Qt.OtherFocusReason)
+        return True
+
+    def review_frame(self, job, seq, *, fallback=True):
         q = self.s.queue
+        if q is None or self.registry is None or self.registry.get(job) is None:
+            return False
         run = self._runtime(job)
-        row = next(iter(q.frames(job,seq,seq+1)),None)
+        if run.page.review.doc is not None and run.page._review_row == seq:
+            return True
+        if not run.page.review.can_leave():
+            return False
+        # The save/discard question can process an agent request before it
+        # returns. Resolve the new row and check its current ownership now.
+        row = next(iter(q.frames(job, seq, seq + 1)), None)
         if row is None:
-            return
-        if row['state'] not in ('annotated','empty','review'):
-            return self.browse_frame(job, seq)
+            return False
         path, base = row['image'], row['base']
         current = self.w.filePath
         try:
-            if run.page.review.doc is not None and run.page.review.doc.path == path:
-                return
+            self._validate_context()
+            if row['state'] == 'writing' or (run.issued is not None and run.issued[0] == row['token']):
+                raise ValueError('The agent is working on this image. Choose another image to edit.')
             if current and (canonical(current)==canonical(path) or
                             canonical(self.w.annotationBasePathForImage(current))==canonical(base)):
-                raise ValueError(self.s.tr_ui('This image is open in the main window. Switch that image first.'))
+                raise ValueError('This image is open in the main window. Switch that image first.')
             if self.s.row_for(path)<0 or canonical(self.w.annotationBasePathForImage(path))!=canonical(base):
                 raise ValueError('The image or label folder is no longer part of this project.')
-            if self.locked(path,base) or self.legacy_conflict(path,base):
+            if (self._review_locked(path, base) or self._reserved_by_other_task(job, path, base)
+                    or self.legacy_conflict(path, base)):
                 raise ValueError('An image or its annotation is already reserved by another task.')
-            doc = ReviewDocument(row, q.ctx, q.target(row))
-        except Exception:
-            self.browse_frame(job, seq)
-            return
-        if not run.page.review.can_leave():
-            return
+            before_replace = None
+            if self.registry.get(job)['kind'] == 'rework':
+                # Keep each subsequent human correction separate from the
+                # immutable before/after pair written by the agent.
+                def before_replace(target):
+                    backup = row if row['state'] == 'pending' else dict(job=job + '-manual-' + uuid.uuid4().hex)
+                    q.backup_label(backup, target, digest(target))
+                    doc.before_replace = None
+            doc = ReviewDocument(row, q.ctx, q.target(row), before_replace=before_replace)
+        except Exception as error:
+            if fallback:
+                self.browse_frame(job, seq, check_review=False)
+            run.page.review_hint.setText(self.s.tr_ui('Could not open review: {error}').format(
+                error=self.s.tr_ui(str(error))))
+            run.page.review_hint.show()
+            return False
         classes = [name for name in self.w.labelSelectionOrder() if name in doc.classes]
-        run.page.showReview(seq,doc,classes,self.w.labelShortcutMappings)
+        run.page.showReview(seq, doc, classes, self.w.labelShortcutMappings)
         self.s.sync_reservations(relocate=False)
+        return True
+
+    def review_saved(self, job, path, count):
+        self.s.review_saved(path, count)
+        run = self.runs.get(job)
+        q = self.s.queue
+        if run is None or q is None or run.page._review_row is None:
+            return
+        seq = run.page._review_row
+        try:
+            row = next(iter(q.frames(job, seq, seq + 1)), None)
+            if row is None or row['image'] != path or row['state'] != 'pending':
+                return
+            q.finish(row, 'annotated' if count else 'empty', 'Saved manually in task page')
+            meta = self.registry.get(job)
+            if meta and meta['state'] in ('queued', 'paused', 'stopped') and q.head(job) is None:
+                self.registry.complete(job, manual=True)
+                self.notify_completed(meta['name'])
+            changed = q.frames(job, seq, seq + 1)
+            run.page.updateRows(changed, run.page._active_row, self.s.tr_ui)
+            self.reservations_changed()
+            self.render_status(job, run)
+            self.refresh_menu()
+        except (ValueError, sqlite3.Error) as error:
+            self.warn(error)
 
     def summary(self, meta, owner=None, details=True):
         q = self.s.queue
@@ -787,6 +924,11 @@ class ManagedAgentTasks(QObject):
         result.update(name=meta['name'], kind=meta['kind'], state=meta['state'],
                       worker=meta['worker'], owned=bool(owner and owner==meta['owner']),
                       active=meta['state']=='running', complete=meta['state']=='complete')
+        if meta['kind'] == 'rework':
+            result['rework_stats'] = q.rework_stats(job)
+            result['unchanged'] = q.db.execute("""SELECT COUNT(*) FROM task_rework_frame_stats
+                JOIN frame USING(job,seq) WHERE job=? AND modified=0 AND added=0 AND deleted=0
+                AND state IN ('annotated','empty')""", (job,)).fetchone()[0]
         return result
 
     def list_tasks(self, owner):
@@ -822,6 +964,7 @@ class ManagedAgentTasks(QObject):
                 q.db.execute('UPDATE job SET rules=?,allowed=? WHERE id=?',(rules,json.dumps(allowed),job))
         run = self._runtime(job)
         run.owner=owner
+        run.responded()
         run.clock.start(job,q.load_timing(job))
         self.refresh_menu()
         return self.deliver(claimed, run)
@@ -833,13 +976,14 @@ class ManagedAgentTasks(QObject):
         if meta is None:
             raise ValueError('Use an exact task ID from list_tasks.')
         existing=self.runs.get(job)
-        if (name in ('submit_and_next','edit_labels_and_next') and meta['state']=='complete'
+        if (name in SUBMISSION_TOOLS and meta['state']=='complete'
                 and owner and existing and existing.owner==owner):
             # A lost acknowledgement of the last write is read-only on retry.
             if q.db.execute('SELECT 1 FROM frame WHERE job=? AND token=?',(job,token)).fetchone():
                 return self.s.content(self.summary(meta,owner))
         self.registry.require_claim(job,owner)
         run = self._runtime(job)
+        run.responded()
         if name=='current_task_image':
             return self.deliver(meta,run)
         row = q.db.execute('SELECT * FROM frame WHERE job=? AND token=?',(job,token)).fetchone()
@@ -849,6 +993,8 @@ class ManagedAgentTasks(QObject):
             if name=='preview_box':
                 raise ValueError('This image has already been processed')
             return self.deliver(meta,run)
+        if self._review_locked(row['image'], row['base']):
+            raise ValueError('This image is being edited manually. Wait for that edit to finish.')
         if (not run.issued or run.issued!=(token,args['image_revision'],row['stamp'])
                 or self.s.row_for(row['image'])<0 or
                 canonical(self.w.annotationBasePathForImage(row['image']))!=canonical(row['base'])):
@@ -864,8 +1010,11 @@ class ManagedAgentTasks(QObject):
             label, points, _ = box_geometry(args['box'],row['w'],row['h'],q.ctx['classes'],allowed,q.ctx['format'])
             return self.s.content(dict(box_id=slot,preview_count=run.page.preview.showBox(slot,label,points),saved=False))
         boxes=args.get('boxes',[])
-        if name=='edit_labels_and_next':
-            count=q.submit_edit(job,token,args['mode'],boxes,args.get('class_ids'))
+        if name=='patch_labels_and_next':
+            count = q.submit_patch(job, token, args['operations'])
+            saved = count is not None
+        elif name=='edit_labels_and_next':
+            count=q.submit_edit(job,token,args['mode'],boxes,args.get('class_ids'),args.get('class_names'))
             saved=count is not None
         elif name=='submit_and_next':
             saved=q.submit(job,token,args['outcome'],boxes,args.get('reason',''))
@@ -873,7 +1022,11 @@ class ManagedAgentTasks(QObject):
         else:
             raise ValueError('Unsupported managed task operation')
         if saved:
-            run.clock.record_submission(len(boxes))
+            units = len(boxes)
+            if name == 'patch_labels_and_next':
+                units = sum((q.rework_frame_stats(job, row['seq']) or {}).values())
+            run.clock.record_submission(units)
+            run.image_clock.record_submission(token)
             self.save_clock(job,run)
         run.page.preview.clearBoxes()
         run.issued=None
@@ -882,6 +1035,7 @@ class ManagedAgentTasks(QObject):
             self.s.mark_review(index)
         elif saved:
             self.w.fileModel.updateAnnotationCount(index,row['image'],count)
+            self.w.fileModel.labelsChanged.emit()
             self.w.updateLabelStatistics()
         self.reservations_changed()
         return self.deliver(meta,run)
@@ -890,17 +1044,22 @@ class ManagedAgentTasks(QObject):
         q = self.s.queue
         job = meta['task_id']
         previous_head = q.head(job)
-        row = q.next(job)
+        row = q.next(job, blocked=lambda frame: self._review_locked(frame['image'], frame['base']))
         if previous_head is not None and (row is None or row['seq']!=previous_head['seq']):
             self.reservations_changed()
         if row is None:
+            run.image_clock.pause()
             run.issued=None
             run.page.preview.setImage()
             head=q.head(job)
             if head is not None:
                 self.render(job,run,end=head['seq'])
-                return self.s.content(dict(task_id=job,continuation_required=True))
+                result = dict(task_id=job, continuation_required=True)
+                if self._review_locked(head['image'], head['base']):
+                    result.update(manual_edit=True, message='This image is being edited manually. Wait for that edit to finish.')
+                return self.s.content(result)
             self.registry.complete(job)
+            self.notify_completed(meta['name'])
             self.pause_clock(job,run)
             self.render(job,run)
             self.reservations_changed()
@@ -915,6 +1074,7 @@ class ManagedAgentTasks(QObject):
             if str(error)!='Unreadable candidate image':
                 raise
             q.finish(row,'review','unreadable image')
+            run.image_clock.pause()
             self.s.mark_review(self.s.row_for(path))
             run.issued=None
             run.page.preview.setImage()
@@ -937,5 +1097,8 @@ class ManagedAgentTasks(QObject):
                   instructions=config['rules'],remaining=q.summary(job,details=False)['remaining'])
         info.update(q.previous_annotations(row,width,height))
         if meta['kind']=='rework':
-            info.update(rework_id=job,label_submission='Use edit_labels_and_next for partial edits.')
+            info.update(rework_id=job, label_submission=(
+                'Use patch_labels_and_next for individual changes, using box_id from previous_annotations. '
+                'Send operations=[] for a checked, unchanged image.'))
+        run.image_clock.issue(row['token'])
         return self.s.content(info,encoded)

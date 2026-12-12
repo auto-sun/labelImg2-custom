@@ -21,8 +21,14 @@ def obj(props, required=()):
 STR={'type':'string'}
 NUM={'type':'number'}
 BRIDGE_ID = uuid.uuid4().hex
-BOX=obj(dict(class_id={'type':'integer','minimum':0},cx=NUM,cy=NUM,w=NUM,h=NUM,angle_deg=NUM),
-        ['class_id','cx','cy','w','h'])
+CLASS_NAME = dict(STR, description='Preferred: exact allowed project name, case sensitive. If also supplying class_id they must agree.')
+BOX=obj(dict(class_name=CLASS_NAME,class_id={'type':'integer','minimum':0},cx=NUM,cy=NUM,w=NUM,h=NUM,angle_deg=NUM),
+        ['cx','cy','w','h'])
+BOX['anyOf'] = [{'required': ['class_name']}, {'required': ['class_id']}]
+OLD_BOX_ID = {'type': 'integer', 'minimum': 1, 'maximum': 2000}
+PATCH_OPERATION = obj(dict(op={'type': 'string', 'enum': ['add', 'delete', 'update']},
+                           box_id=OLD_BOX_ID, class_name=CLASS_NAME, class_id={'type': 'integer', 'minimum': 0}, box=BOX), ['op'])
+SUBMISSION_TOOLS = ('submit_and_next', 'edit_labels_and_next', 'patch_labels_and_next')
 TOOLS={
     'list_images':('List candidate images in the authorized project without locking or opening them. '
                    'Use folder (project-relative), contains (filename substring), unlabeled_only or staged_only. '
@@ -51,7 +57,7 @@ TOOLS={
     'submit_and_next':('Submit the issued image exactly once and receive the next image. Geometry in original '
                        'oriented image pixels, clockwise angle_deg. Use exact class IDs. '
                        'annotated requires boxes; empty means confirmed background; review requires reason and writes no label. '
-                       'This replaces the entire label on rework; use edit_labels_and_next for partial changes.',
+                       'This replaces the entire label on rework; use patch_labels_and_next for partial changes.',
                        obj(dict(task_id=STR,image_token=STR,image_revision=STR,outcome={'enum':['annotated','empty','review']},
                                 boxes={'type':'array','maxItems':2000,'items':BOX},reason=STR),
                            ['task_id','image_token','image_revision','outcome'])),
@@ -59,16 +65,28 @@ TOOLS={
         'Edit an existing label for the issued image in an authorized rework task, then get the next image. '
         'Only use when the user requests partial edits. Read previous_annotations first. '
         'append keeps every existing box, adding only the supplied new boxes (boxes=[] leaves the label unchanged). '
-        'replace_classes removes ALL old boxes for class_ids and adds the supplied final replacements; '
+        'replace_classes removes ALL old boxes for exact class_names or class_ids and adds the supplied final replacements; '
         'old boxes of other classes stay as-is. Replacement boxes may use any allowed class, including a new class '
         'for a class rename. For replace_classes, boxes=[] removes those classes; do this only if explicitly requested. '
         'Do not include retained old boxes. Use exact class IDs and original oriented pixels, clockwise angle_deg.',
         obj(dict(task_id=STR,image_token=STR,image_revision=STR,
                  mode={'type':'string','enum':['append','replace_classes']},
+                 class_names={'type':'array','minItems':1,'uniqueItems':True,'items':CLASS_NAME},
                  class_ids={'type':'array','minItems':1,'uniqueItems':True,
                             'items':{'type':'integer','minimum':0}},
                  boxes={'type':'array','maxItems':2000,'items':BOX}),
             ['task_id','image_token','image_revision','mode','boxes'])),
+    'patch_labels_and_next': (
+        'Apply individual edits to the authorized existing label for this issued rework image and get the next image. '
+        'Read box_id from previous_annotations for this exact image revision. Submit all operations once. '
+        'add supplies a new full box. delete supplies only the old box_id. update supplies the old box_id plus '
+        'either class_name or class_id alone (keep the geometry) or a full replacement box (class and original oriented pixels, '
+        'clockwise angle_deg). Do not submit multiple operations for the same old box or resend unchanged boxes. '
+        'Use operations=[] to keep a checked image unchanged and advance. Use submit_and_next with outcome=review '
+        'and a reason if unable to verify. Changes are counted only after saving; a class change is one update.',
+        obj(dict(task_id=STR, image_token=STR, image_revision=STR,
+                 operations={'type': 'array', 'maxItems': 2000, 'items': PATCH_OPERATION}),
+            ['task_id', 'image_token', 'image_revision', 'operations'])),
     'list_tasks':('List task tabs the user created in this project, with IDs, names, modes, states, and progress. '
                   'Do not pick a task other than the one the user told you to work on.',
                   obj({})),
@@ -153,10 +171,12 @@ def serve(instream=None,outstream=None,call=request_gui):
                             'To pick images, call list_images; '
                             'use inspect_image when the filter depends on visual contents, then pass selected '
                             'relative paths to start_task. Use use_staged:true for the human\'s file-list selection. '
+                            'Prefer exact class_name on boxes; class_id remains supported. Never guess class IDs. '
                             'For live annotation, call preview_box '
                             'immediately for each target as you identify it; do not wait until the image is done. '
                             'For new labels or full rework, use submit_and_next with all final boxes (previews are not saved). '
-                            'For partial rework, use edit_labels_and_next instead; never resend the boxes to be kept. '
+                            'For partial rework, prefer patch_labels_and_next; use box_id from previous_annotations '
+                            'and submit all operations for each image once. Do not resend unchanged boxes. '
                                          'Do not resume a task the user stopped without permission. '
                                          'Use request_rework only when the user explicitly asks to redo saved labels. '
                                          'Rework returns the first image directly; do not wait for another approval. '

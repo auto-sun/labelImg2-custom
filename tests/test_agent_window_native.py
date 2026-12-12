@@ -94,6 +94,11 @@ class NativeTaskWindowPlacementTests(unittest.TestCase):
                     last_good = read_frame().size()
                     short_height = min(round(283 * dpi_scale), area.width() // 5,
                                        area.height() // 3)
+                    # A normal SetWindowPos respects Qt's minimum tracking size
+                    # (including the review editor and timing labels). Simulate
+                    # a late OS restore that bypasses that limit for this move.
+                    minimum = window.minimumSize()
+                    window.setMinimumHeight(1)
                     move_physical(area.x() - 6, area.bottom() - short_height - 30,
                                   area.width() + 6, short_height)
                     damaged = placement.geometry(hwnd)
@@ -107,6 +112,7 @@ class NativeTaskWindowPlacementTests(unittest.TestCase):
                             break
                     self.assertTrue(area.contains(read_frame()), read_frame())
                     self.assertEqual(last_good, read_frame().size())
+                    window.setMinimumSize(minimum)
 
                     x = max(3606, max(work.right() for _, work in areas) + 100)
                     move_physical(x, 907, 866, 519)
