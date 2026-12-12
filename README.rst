@@ -18,23 +18,23 @@ detailed list of changes.
 Interface preview
 -----------------
 
-.. image:: docs/images/labelimg2-interface-redacted.png
-   :alt: LabelImg2 Custom annotation interface
+.. image:: docs/images/workspace-light.png
+   :alt: LabelImg2 Custom light workspace with grouped labels and file filters
+
+`Dark workspace <docs/images/workspace-dark.png>`__ · `Agent task tab <docs/images/agent-task.png>`__
+
+Choose **Settings → Appearance** to switch between Light, Dark and Follow
+system, or adjust label opacity without restarting. Category colors stay
+consistent in both themes. Select or hover over a box to see it at full opacity.
+
+Use the file filters to select images for annotation or review. Separate
+MCP clients can claim separate task tabs while you keep annotating. Each
+tab supports manual corrections, change comparison and rollback.
 
 Downloads
 ---------
 
-`Download the v2.8.9 Windows installer (64-bit EXE) <https://github.com/auto-sun/labelImg2-custom/releases/download/v2.8.9/LabelImg2Custom-2.8.9-Setup.exe>`__.
-
-Version 2.8.8 adds total and average agent task times, class editing by
-double-click, and a keyboard shortcut to toggle the current image's review
-mark. Space confirmation takes priority over the review mark color.
-
-Version 2.8.7 keeps the Box Labels panel readable after switching images or
-undoing an edit, fixes stale rows during File List scrolling, and restores
-the task window when it becomes too wide and shallow on mixed-DPI desktops.
-
-Version 2.8.4 adds batch review marks and recycling from the file list, animated window transitions, and a replayable guide after updates. The MCP task window previews agent annotations separately, so you can label other images at the same time.
+`Download the v2.9.15 Windows installer (64-bit EXE) <https://github.com/auto-sun/labelImg2-custom/releases/download/v2.9.15/LabelImg2Custom-2.9.15-Setup.exe>`__.
 
 With no box selected, the wheel (or Ctrl+wheel) zooms the image in or out by
 8 percentage points per notch. Fit Window leaves at least 40 px on each side

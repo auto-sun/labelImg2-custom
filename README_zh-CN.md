@@ -18,11 +18,17 @@ Fork 网络，但上游来源、版权和许可证声明仍完整保留。
 
 ## 界面预览
 
-![LabelImg2 Custom 标注界面](docs/images/labelimg2-interface-redacted.png)
+![LabelImg2 Custom 深色标注工作区](docs/images/workspace-dark.png)
+
+[浅色工作区](docs/images/workspace-light.png) · [智能体任务页](docs/images/agent-task.png)
+
+在「设置 → 外观」切换浅色、深色或跟随系统，拖动「标签透明度」可实时调整底衬和框线。默认值为 85%，选中或悬停的框始终全不透明。
 
 ## 下载与安装
 
-[下载 Windows 安装包 v2.8.9（64 位 EXE）](https://github.com/auto-sun/labelImg2-custom/releases/download/v2.8.9/LabelImg2Custom-2.8.9-Setup.exe)
+[下载 Windows 安装包 v2.9.15（64 位 EXE）](https://github.com/auto-sun/labelImg2-custom/releases/download/v2.9.15/LabelImg2Custom-2.9.15-Setup.exe) · [本版更新](docs/releases/v2.9.15.md)
+
+选图后右键「新建智能体任务」，选择「打标签」或「修改标签」。任务页可浏览队列、手动修正、对比修改前后和回滚。多个智能体请分别连接 MCP，并领取各自的任务 ID。
 
 v2.8.9 改进画布操作：四边默认各至少留 40 px，图片滚轮缩放每格 8 个百分点，选中框后的缩放灵敏度不变。
 
@@ -33,7 +39,7 @@ v2.7.6 新增空工作区欢迎页。打开图片目录后，可直接点选检�
 旧版扁平标签也会按唯一文件名匹配；有同名图片时不会猜测归属。
 帮助菜单新增“检查更新”和默认勾选的“启动时自动检查更新”。关闭勾选后重启不再自动联网检查。
 安装版同意更新后下载、校验 SHA256，再处理未保存标注并运行安装器；源码版打开发行页。
-网络失败不妨碍标注。详见 [v2.8.9 发行说明](docs/releases/v2.8.9.md)。
+网络失败不妨碍标注。
 
 双击安装后从开始菜单启动即可，无需配置 Python、Conda 或依赖包。
 安装包内含 CPU 版自动标注依赖，但不附带 `.pt` 模型权重。
