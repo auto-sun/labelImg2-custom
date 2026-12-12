@@ -130,7 +130,10 @@ class ReleaseTour(MotionDialog):
         self.resize(min(620,area.width()-48),min(370,area.height()-48))
         self.heading=QLabel()
         font=self.heading.font()
-        font.setPointSize(font.pointSize()+3)
+        if font.pixelSize() > 0:
+            font.setPixelSize(font.pixelSize()+4)
+        else:
+            font.setPointSize(font.pointSize()+3)
         font.setBold(True)
         self.heading.setFont(font)
         self.heading.setWordWrap(True)

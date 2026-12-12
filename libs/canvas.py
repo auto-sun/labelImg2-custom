@@ -7,6 +7,8 @@ from PyQt5.QtWidgets import *
 
 from .shape import Shape
 from .label_layout import LabelLayout
+from .workspace_theme import (ACCENT, CANVAS, SURFACE, class_color, draw_shadow,
+                              translucent, ui_font)
 from .lib import distance
 from libs.labelFile import LabelFile
 from .shortcut_input import disable_ime_for_shortcuts
@@ -63,8 +65,8 @@ class Canvas(QWidget):
         self.selectedShape = None  # save the selected shape here
         self.selectedShapes = []    # multi-selection list
         self.selectedShapeCopy = None
-        self.drawingLineColor = QColor(0, 0, 255)
-        self.drawingRectColor = QColor(0, 0, 255) 
+        self.drawingLineColor = QColor(SURFACE)
+        self.drawingRectColor = QColor(SURFACE)
         self.line = Shape(line_color=self.drawingLineColor)
         self.prevPoint = QPointF()
         self.offsets = QPointF(), QPointF()
@@ -1223,22 +1225,15 @@ class Canvas(QWidget):
         if not self._agentPreview:
             return
         painter.save()
-        pen = QPen(QColor('#00f5ee'), 2, Qt.DashLine)
-        pen.setCosmetic(True)
-        painter.setPen(pen)
-        painter.setBrush(QColor(0, 140, 140, 30))
+        layout = LabelLayout(QRectF(self.pixmap.rect()), painter.worldTransform())
+        painter.setBrush(Qt.NoBrush)
+        painter.setFont(ui_font())
         for slot, (label, polygon) in self._agentPreview.items():
+            painter.setPen(QPen(class_color(label), 1.5 / self.scale))
             painter.drawPolygon(polygon)
-            painter.save()
-            painter.translate(polygon.boundingRect().topLeft())
-            painter.scale(1 / self.scale, 1 / self.scale)
             text = 'MCP %s · %s' % (slot, label)
-            rect = painter.fontMetrics().boundingRect(text).adjusted(-3, -1, 3, 1)
-            rect.moveTopLeft(QPoint(1, 1))
-            painter.fillRect(rect, QColor(0, 55, 60, 220))
-            painter.setPen(Qt.white)
-            painter.drawText(rect, Qt.AlignCenter, text)
-            painter.restore()
+            layout.add(painter, polygon.boundingRect().topLeft(), text)
+        layout.paint(painter)
         painter.restore()
 
     def paintEvent(self, event):
@@ -1257,7 +1252,10 @@ class Canvas(QWidget):
 
 
 
-        #p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(event.rect(), QColor(CANVAS))
+        p.setRenderHint(QPainter.Antialiasing)
+        draw_shadow(p, QRectF(self.offsetToCenter() * self.scale,
+                              QSizeF(self.pixmap.size()) * self.scale))
         p.setRenderHint(QPainter.HighQualityAntialiasing)
         if self.scale < 1.0:
             p.setRenderHint(QPainter.SmoothPixmapTransform)
@@ -1279,17 +1277,17 @@ class Canvas(QWidget):
                 elif self.showCenter:
                     shape.fill = shape.selected or shape == self.hShape
                     shape.paintNormalCenter(p) #shape.paint(p)
-        label_layout.paint(p)
         if self.current:
-            self.current.paint(p)
-            self.line.paint(p)
+            self.current.paint(p, label_layout)
+            self.line.paint(p, label_layout)
         if self.selectedShapeCopy:
-            self.selectedShapeCopy.paint(p)
+            self.selectedShapeCopy.paint(p, label_layout)
+        label_layout.paint(p)
 
         if self._marqueeStart is not None and self._marqueeDragging:
             p.save()
-            p.setPen(QPen(QColor(0, 170, 255), 1.5 / self.scale, Qt.DashLine))
-            p.setBrush(QBrush(QColor(0, 170, 255, 45)))
+            p.setPen(QPen(QColor(ACCENT), 1.5 / self.scale, Qt.DashLine))
+            p.setBrush(QBrush(translucent(ACCENT, .16)))
             p.drawRect(self._marqueeRect())
             p.restore()
 
@@ -1300,9 +1298,8 @@ class Canvas(QWidget):
             rightBottom = self.line[1]
             rectWidth = rightBottom.x() - leftTop.x()
             rectHeight = rightBottom.y() - leftTop.y()
-            p.setPen(self.drawingRectColor)
-            brush = QBrush(Qt.BDiagPattern)
-            p.setBrush(brush)
+            p.setPen(QPen(self.drawingRectColor, 1.5 / self.scale))
+            p.setBrush(Qt.NoBrush)
             # p.drawRect(leftTop.x(), leftTop.y(), rectWidth, rectHeight)
             p.drawRect(int(leftTop.x()), int(leftTop.y()), int(rectWidth), int(rectHeight))
 
@@ -1775,8 +1772,7 @@ class Canvas(QWidget):
     @verified.setter
     def verified(self, value):
         self._verified = bool(value)
-        color = (QColor(184, 239, 38, 128) if value else
-                 QColor(232, 232, 232, 255))
+        color = QColor(CANVAS)
         palette = self.palette()
         if palette.color(self.backgroundRole()) != color:
             palette.setColor(self.backgroundRole(), color)

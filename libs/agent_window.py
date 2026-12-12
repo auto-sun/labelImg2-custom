@@ -9,6 +9,7 @@ from .ui_geometry import (available_screen_geometry, reachable_window_title, rec
                           screen_work_areas, squashed_task_window)
 from .window_motion import MotionDialog
 from .label_layout import LabelLayout
+from .workspace_theme import CANVAS, class_color, draw_shadow, ui_font
 from .windows_window_placement import windows_window_placement
 
 
@@ -73,25 +74,30 @@ class AgentPreview(QWidget):
         self.update()
         return len(self.boxes)
 
+    def imageScale(self):
+        width, height = self.original
+        return min((self.width() - 48) / width, (self.height() - 48) / height)
+
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor('#22262c'))
+        painter.fillRect(self.rect(), QColor(CANVAS))
         if self.image is None:
             return
         painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         width, height = self.original
-        scale = min(self.width() / width, self.height() / height)
+        scale = self.imageScale()
         origin = QPointF((self.width() - width * scale) / 2,
                          (self.height() - height * scale) / 2)
-        painter.drawImage(QRectF(origin.x(), origin.y(), width * scale, height * scale), self.image)
-        pen = QPen(QColor('#4cf1f4'), 2, Qt.DashLine)
-        layout = LabelLayout(QRectF(origin.x(), origin.y(), width * scale, height * scale))
+        target = QRectF(origin.x(), origin.y(), width * scale, height * scale)
+        draw_shadow(painter, target)
+        painter.drawImage(target, self.image)
+        painter.setFont(ui_font())
+        layout = LabelLayout(target)
         for slot, (label, points) in self.boxes.items():
             polygon = QPolygonF([origin + QPointF(x * scale, y * scale) for x, y in points])
-            painter.setPen(pen)
+            painter.setPen(QPen(class_color(label), 1.5, Qt.SolidLine))
             painter.drawPolygon(polygon)
             point = polygon.boundingRect().topLeft()
-            painter.setPen(QColor('#4cf1f4'))
             layout.add(painter, point, '#%d %s' % (slot, label))
         layout.paint(painter)
 

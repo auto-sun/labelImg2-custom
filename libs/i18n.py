@@ -131,6 +131,7 @@ _ROWS = {
     'Agent task completed': ('任务完成，图片已解锁','タスク完了、画像の確保を解除','Tarea completada; imágenes liberadas','اكتملت المهمة وأُفرج عن الصور','Tâche terminée, images libérées','작업 완료, 이미지 잠금 해제'),
     'Task stopped; images released': ('任务已停止，图片已解锁','タスク停止、画像の確保を解除','Tarea detenida; imágenes liberadas','توقفت المهمة وأُفرج عن الصور','Tâche arrêtée, images libérées','작업 중지, 이미지 잠금 해제'),
     'Saved': ('已保存','保存済み','Guardada','محفوظة','Enregistrée','저장됨'),
+    'Unsaved': ('未保存','未保存','Sin guardar','غير محفوظ','Non enregistré','저장되지 않음'),
     'Empty annotation': ('空标签','空のラベル','Anotación vacía','تسمية فارغة','Annotation vide','빈 레이블'),
     'Needs review': ('待复核','要確認','Por revisar','تحتاج للمراجعة','À vérifier','검토 필요'),
     'Review image': ('复核图片', '画像を確認', 'Revisar imagen', 'مراجعة الصورة', 'Vérifier l’image', '이미지 검토'),

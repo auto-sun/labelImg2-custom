@@ -6,6 +6,7 @@ from PyQt5.QtGui import *
 from PyQt5.QtCore import *
 
 from libs.lib import distance
+from .workspace_theme import SURFACE, class_color, translucent
 import sys
 import math
 
@@ -117,11 +118,8 @@ class Shape(object):
 
     def paint(self, painter, layout=None):
         if self.points:
-            color = self.select_line_color if self.selected else self.line_color
-            pen = QPen(color)
-            # Try using integer sizes for smoother drawing(?)
-            pen.setWidth(max(1, int(round(2.0 / self.scale))))
-            #pen.setWidth(int(round(2.0/self.scale)))
+            color = class_color(self.label)
+            pen = QPen(color, (2.5 if self.selected else 1.5) / self.scale, Qt.SolidLine)
             painter.setPen(pen)
 
             line_path = QPainterPath()
@@ -139,10 +137,14 @@ class Shape(object):
             if self.isClosed():
                 line_path.lineTo(self.points[0])
 
+            if self.fill:
+                painter.fillPath(line_path, translucent(color, .12 if self.selected else .06))
             painter.drawPath(line_path)
-            if self.highlightCorner:
+            if self.highlightCorner or self.selected:
+                painter.setPen(QPen(QColor(SURFACE), 1.5 / self.scale))
                 painter.drawPath(vrtx_path)
-                painter.fillPath(vrtx_path, self.vertex_fill_color)
+                painter.fillPath(vrtx_path, color)
+                painter.setPen(pen)
 
             # Draw text at the top-left
             if self.paintLabel:
@@ -153,10 +155,12 @@ class Shape(object):
                     min_y = min(min_y, point.y())
                 if min_x != sys.maxsize and min_y != sys.maxsize:
                     font = QFont()
-                    # The normal label pass draws in widget coordinates. An
-                    # in-progress shape without a layout still uses image space.
-                    font.setPointSizeF(self.LABEL_POINTS if layout is not None
-                                       else self.LABEL_POINTS / self.scale)
+                    # In the workspace use the application's pixel font. Standalone
+                    # point-based painters and image-space draws keep their scale.
+                    if layout is None:
+                        font.setPointSizeF(self.LABEL_POINTS / self.scale)
+                    elif font.pixelSize() < 0:
+                        font.setPointSizeF(self.LABEL_POINTS)
                     font.setBold(False)
                     painter.setFont(font)
                     label_text = str(self.label or '').strip()
@@ -164,7 +168,7 @@ class Shape(object):
                     if extra_text:
                         label_text = ('%s (%s)' % (label_text, extra_text)
                                       if label_text else extra_text)
-                    painter.setPen(QColor(255,0,0))
+                    painter.setPen(color)
                     if layout is not None and label_text:
                         layout.add(painter, QPointF(min_x, min_y), label_text)
                     elif label_text:
@@ -172,10 +176,6 @@ class Shape(object):
                         painter.drawText(int(min_x), int(baseline), label_text)
                     painter.setPen(pen)
                     
-            if self.fill:
-                color = self.select_fill_color if self.selected else self.fill_color
-                painter.fillPath(line_path, color)
-
             if self.center is not None and self.isRotated:
                 edgemid = (self.points[0] + self.points[1]) / 2
 
@@ -184,7 +184,8 @@ class Shape(object):
                 center_path.moveTo(edgemid)
                 center_path.lineTo(self.center)
 
-                pen.setStyle(Qt.DotLine)
+                pen.setWidthF(1 / self.scale)
+                pen.setColor(translucent(color, .64))
                 painter.setPen(pen)
                 painter.drawPath(center_path)
                 #d = self.point_size / self.scale
@@ -201,7 +202,7 @@ class Shape(object):
             center_path.addRect(self.center.x() - d / 2, self.center.y() - d / 2, d, d)
             painter.drawPath(center_path)
             if not self.isRotated:
-                painter.fillPath(center_path, QColor(0, 0, 0))
+                painter.fillPath(center_path, class_color(self.label))
 
     def drawVertex(self, path, i):
         d = self.point_size / self.scale

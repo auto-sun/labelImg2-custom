@@ -1,6 +1,7 @@
 """Label-only layout in painter coordinates; the annotation geometry never moves."""
 from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import QFontMetricsF, QPen
+from .workspace_theme import draw_chip
 
 
 class LabelLayout:
@@ -53,10 +54,12 @@ class LabelLayout:
             anchor = self.transform.map(anchor)
         font = painter.font()
         metrics = QFontMetricsF(font, painter.device())
-        height = max(.01, metrics.height() + 1)
-        width = max(1, int(self.area.width()-4))
+        height = metrics.height() + 4
+        width = max(1, int(self.area.width()-24))
         text = metrics.elidedText(text, Qt.ElideRight, width)
-        rect = self.place(anchor, metrics.horizontalAdvance(text)+4, height)
+        if not text or height > self.area.height():
+            return
+        rect = self.place(anchor, metrics.horizontalAdvance(text)+24, height)
         self.pending.append((anchor, rect, text, font, painter.pen().color()))
 
     def paint(self, painter):
@@ -69,7 +72,6 @@ class LabelLayout:
                 painter.drawLine(anchor, QPointF(max(rect.left(), min(anchor.x(), rect.right())),
                                                   max(rect.top(), min(anchor.y(), rect.bottom()))))
         for _, rect, text, font, color in self.pending:
-            painter.setPen(color)
             painter.setFont(font)
-            painter.drawText(rect, Qt.AlignCenter | Qt.TextSingleLine, text)
+            draw_chip(painter, rect, text, color)
         painter.restore()
