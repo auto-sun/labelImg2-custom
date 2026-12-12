@@ -58,7 +58,11 @@ class Appearance(QObject):
         window.languageManager.applyWidget(window.menus.settings)
         self.monitor = QTimer(self, interval=1500)
         self.monitor.timeout.connect(self.refresh)
-        QApplication.instance().installEventFilter(self)
+        # Do not run Python for every Qt event (including teardown of other
+        # windows). Only watch this workspace and its transient native windows.
+        window.installEventFilter(self)
+        if sys.platform == 'win32':
+            QApplication.instance().focusWindowChanged.connect(self._focus_window)
         self.choose(self.settings.get('workspaceTheme', 'light'), save=False)
 
     def choose(self, mode, save=True):
@@ -91,9 +95,16 @@ class Appearance(QObject):
                 and (widget is self.window or self.window.isAncestorOf(widget)))
 
     def eventFilter(self, obj, event):
-        if event.type() == QEvent.Show and self._has_caption(obj):
+        if event.type() == QEvent.Show:
             native_caption(obj)
         return False
+
+    def _focus_window(self, handle):
+        if handle is None or handle.type() not in (Qt.Dialog, Qt.Window, Qt.Tool):
+            return
+        owner = handle.transientParent()
+        if owner is not None and owner == self.window.windowHandle():
+            native_caption(handle)
 
     def _slider(self):
         row = QWidget()

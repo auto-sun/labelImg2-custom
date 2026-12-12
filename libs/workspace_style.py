@@ -123,7 +123,8 @@ def apply_theme(window, scheme):
     for role in (QPalette.WindowText, QPalette.ButtonText, QPalette.Text):
         palette.setColor(role, QColor(colors['TEXT']))
         palette.setColor(QPalette.Disabled, role, QColor(colors['MUTED']))
-    QApplication.setPalette(palette)
+    if QApplication.palette() != palette:
+        QApplication.setPalette(palette)
     arrow = _IMG + ('/workspace-dark' if scheme == 'dark' else '/workspace')
     window.setStyleSheet(_WORKSPACE.format(ARROW=arrow, **colors))
     window.agentSession.managed.tabs.applyTheme()

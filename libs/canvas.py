@@ -135,7 +135,7 @@ class Canvas(QWidget):
         self.overrideCursor(self._cursor)
 
     def leaveEvent(self, ev):
-        if not self._panning and not QApplication.mouseButtons():
+        if self.hShape is not None and not self._panning and not QApplication.mouseButtons():
             self.unHighlight()
             self.update()
         self.restoreCursor()
