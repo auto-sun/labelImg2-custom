@@ -6,7 +6,10 @@ from PyQt5.QtCore import *
 from PyQt5.QtWidgets import *
 
 from .shape import Shape
+from .canvas_cursor import corner_cursor, edge_cursor, small_cursor
 from .label_layout import LabelLayout
+from .workspace_theme import (colors, outline_color, draw_shadow,
+                              translucent, ui_font)
 from .lib import distance
 from libs.labelFile import LabelFile
 from .shortcut_input import disable_ime_for_shortcuts
@@ -15,8 +18,7 @@ import math
 CURSOR_DEFAULT = Qt.ArrowCursor
 CURSOR_POINT = Qt.PointingHandCursor
 CURSOR_DRAW = Qt.CrossCursor
-CURSOR_MOVE = Qt.ClosedHandCursor
-CURSOR_GRAB = Qt.OpenHandCursor
+CURSOR_MOVE = Qt.SizeAllCursor
 
 
 class Canvas(QWidget):
@@ -63,8 +65,8 @@ class Canvas(QWidget):
         self.selectedShape = None  # save the selected shape here
         self.selectedShapes = []    # multi-selection list
         self.selectedShapeCopy = None
-        self.drawingLineColor = QColor(0, 0, 255)
-        self.drawingRectColor = QColor(0, 0, 255) 
+        self.drawingLineColor = QColor(colors['ON_CANVAS'])
+        self.drawingRectColor = QColor(colors['ON_CANVAS'])
         self.line = Shape(line_color=self.drawingLineColor)
         self.prevPoint = QPointF()
         self.offsets = QPointF(), QPointF()
@@ -133,6 +135,9 @@ class Canvas(QWidget):
         self.overrideCursor(self._cursor)
 
     def leaveEvent(self, ev):
+        if self.hShape is not None and not self._panning and not QApplication.mouseButtons():
+            self.unHighlight()
+            self.update()
         self.restoreCursor()
 
     def focusOutEvent(self, ev):
@@ -234,12 +239,12 @@ class Canvas(QWidget):
         """Update line with last point and current coordinates."""
         if self._panning and Qt.LeftButton & ev.buttons():
             self._panToGlobal(ev.globalPos())
-            self.overrideCursor(CURSOR_MOVE)
+            self.overrideCursor(small_cursor(panning=True))
             ev.accept()
             return
 
         if self._altPressed or bool(ev.modifiers() & Qt.AltModifier):
-            self.overrideCursor(CURSOR_GRAB)
+            self.overrideCursor(CURSOR_MOVE)
             ev.accept()
             return
 
@@ -249,7 +254,7 @@ class Canvas(QWidget):
             if self._ctrlCopyShape is None:
                 drag_distance = (ev.pos() - self._ctrlCopyStartWidget).manhattanLength()
                 if drag_distance < QApplication.startDragDistance():
-                    self.overrideCursor(CURSOR_GRAB)
+                    self.overrideCursor(CURSOR_MOVE)
                     ev.accept()
                     return
 
@@ -383,7 +388,7 @@ class Canvas(QWidget):
                 self.hVertex, self.hShape = index, shape
                 shape.highlightCorner = True
                 shape.highlightVertex(index, shape.MOVE_VERTEX)
-                self.overrideCursor(CURSOR_POINT)
+                self.overrideCursor(corner_cursor(shape.points, index))
                 
                 
                 self.setToolTip("Click & drag to move point")
@@ -392,7 +397,12 @@ class Canvas(QWidget):
 
                 self.update()
                 break
-            elif shape.containsPoint(pos):
+            bounds = shape.boundingRect().adjusted(-4 / self.scale, -4 / self.scale,
+                                                   4 / self.scale, 4 / self.scale)
+            if not bounds.contains(pos):
+                continue
+            edge = edge_cursor(shape.points, pos, self.scale)
+            if edge is not None or shape.containsPoint(pos):
                 if self.selectedVertex():
                     self.hShape.highlightClear()
                 self.hVertex, self.hShape = None, shape
@@ -414,7 +424,7 @@ class Canvas(QWidget):
 
                 self.setToolTip(tooltip_str)
                 #self.setStatusTip(self.toolTip())
-                self.overrideCursor(CURSOR_GRAB)
+                self.overrideCursor(edge or CURSOR_MOVE)
                 
                 self.updateLocalScaleMap(pos.x(), pos.y())
 
@@ -440,7 +450,7 @@ class Canvas(QWidget):
         if ev.button() == Qt.LeftButton and alt_pressed:
             self._panning = True
             self._panLastGlobalPos = ev.globalPos()
-            self.overrideCursor(CURSOR_MOVE)
+            self.overrideCursor(small_cursor(panning=True))
             ev.accept()
             return
 
@@ -463,7 +473,7 @@ class Canvas(QWidget):
                 self._ctrlCopyStartWidget = QPoint(ev.pos())
                 self.prevPoint = QPointF(pos)
                 self.calculateOffsets(shape, pos)
-                self.overrideCursor(CURSOR_GRAB)
+                self.overrideCursor(CURSOR_MOVE)
                 ev.accept()
                 return
 
@@ -502,7 +512,7 @@ class Canvas(QWidget):
             alt_pressed = self._altPressed or bool(
                 QApplication.keyboardModifiers() & Qt.AltModifier
             )
-            self.overrideCursor(CURSOR_GRAB if alt_pressed else CURSOR_DEFAULT)
+            self.overrideCursor(CURSOR_MOVE if alt_pressed else CURSOR_DEFAULT)
             ev.accept()
             return
 
@@ -514,7 +524,7 @@ class Canvas(QWidget):
                 # Preserve the existing Ctrl-click multi-selection behaviour.
                 self.selectShapePoint(pos, Qt.ControlModifier)
                 self.prevPoint = pos
-            self.overrideCursor(CURSOR_GRAB if self.selectedShape else CURSOR_DEFAULT)
+            self.overrideCursor(CURSOR_MOVE if self.selectedShape else CURSOR_DEFAULT)
             self.repaint()
             self.shapeChangeFinished.emit()
             ev.accept()
@@ -525,7 +535,7 @@ class Canvas(QWidget):
                 self._marqueeEnd = self.transformPos(ev.pos())
                 self._finishMarqueeSelection()
             self._clearMarqueeSelection()
-            self.overrideCursor(CURSOR_GRAB if self.selectedShape else CURSOR_DEFAULT)
+            self.overrideCursor(CURSOR_MOVE if self.selectedShape else CURSOR_DEFAULT)
             self.repaint()
             ev.accept()
             return
@@ -548,9 +558,9 @@ class Canvas(QWidget):
             #    self.repaint()
         elif ev.button() == Qt.LeftButton and self.selectedShape and self.editing():
             if self.selectedVertex():
-                self.overrideCursor(CURSOR_POINT)
+                self.overrideCursor(corner_cursor(self.hShape.points, self.hVertex))
             else:
-                self.overrideCursor(CURSOR_GRAB)
+                self.overrideCursor(CURSOR_MOVE)
         elif ev.button() == Qt.LeftButton:
             pos = self.transformPos(ev.pos())
             if self.drawing():
@@ -1223,22 +1233,17 @@ class Canvas(QWidget):
         if not self._agentPreview:
             return
         painter.save()
-        pen = QPen(QColor('#00f5ee'), 2, Qt.DashLine)
-        pen.setCosmetic(True)
-        painter.setPen(pen)
-        painter.setBrush(QColor(0, 140, 140, 30))
+        layout = LabelLayout(QRectF(self.pixmap.rect()), painter.worldTransform())
+        painter.setBrush(Qt.NoBrush)
+        painter.setFont(ui_font())
+        hover = self.transformPos(QPointF(self.mapFromGlobal(QCursor.pos()))) if self.underMouse() else None
         for slot, (label, polygon) in self._agentPreview.items():
+            active = hover is not None and polygon.containsPoint(hover, Qt.OddEvenFill)
+            painter.setPen(QPen(outline_color(label, active), 1.5 / self.scale))
             painter.drawPolygon(polygon)
-            painter.save()
-            painter.translate(polygon.boundingRect().topLeft())
-            painter.scale(1 / self.scale, 1 / self.scale)
             text = 'MCP %s · %s' % (slot, label)
-            rect = painter.fontMetrics().boundingRect(text).adjusted(-3, -1, 3, 1)
-            rect.moveTopLeft(QPoint(1, 1))
-            painter.fillRect(rect, QColor(0, 55, 60, 220))
-            painter.setPen(Qt.white)
-            painter.drawText(rect, Qt.AlignCenter, text)
-            painter.restore()
+            layout.add(painter, polygon.boundingRect().topLeft(), text, active)
+        layout.paint(painter)
         painter.restore()
 
     def paintEvent(self, event):
@@ -1257,7 +1262,10 @@ class Canvas(QWidget):
 
 
 
-        #p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(event.rect(), QColor(colors['CANVAS']))
+        p.setRenderHint(QPainter.Antialiasing)
+        draw_shadow(p, QRectF(self.offsetToCenter() * self.scale,
+                              QSizeF(self.pixmap.size()) * self.scale))
         p.setRenderHint(QPainter.HighQualityAntialiasing)
         if self.scale < 1.0:
             p.setRenderHint(QPainter.SmoothPixmapTransform)
@@ -1275,21 +1283,21 @@ class Canvas(QWidget):
                     shape.highlightCorner = (
                         shape.alwaysShowCorner or shape.selected or
                         shape is self.hShape)
-                    shape.paint(p, label_layout)
+                    shape.paint(p, label_layout, hovered=shape is self.hShape)
                 elif self.showCenter:
                     shape.fill = shape.selected or shape == self.hShape
                     shape.paintNormalCenter(p) #shape.paint(p)
-        label_layout.paint(p)
         if self.current:
-            self.current.paint(p)
-            self.line.paint(p)
+            self.current.paint(p, label_layout)
+            self.line.paint(p, label_layout)
         if self.selectedShapeCopy:
-            self.selectedShapeCopy.paint(p)
+            self.selectedShapeCopy.paint(p, label_layout)
+        label_layout.paint(p)
 
         if self._marqueeStart is not None and self._marqueeDragging:
             p.save()
-            p.setPen(QPen(QColor(0, 170, 255), 1.5 / self.scale, Qt.DashLine))
-            p.setBrush(QBrush(QColor(0, 170, 255, 45)))
+            p.setPen(QPen(QColor(colors['ACCENT']), 1.5 / self.scale, Qt.DashLine))
+            p.setBrush(QBrush(translucent(colors['ACCENT'], .16)))
             p.drawRect(self._marqueeRect())
             p.restore()
 
@@ -1300,9 +1308,8 @@ class Canvas(QWidget):
             rightBottom = self.line[1]
             rectWidth = rightBottom.x() - leftTop.x()
             rectHeight = rightBottom.y() - leftTop.y()
-            p.setPen(self.drawingRectColor)
-            brush = QBrush(Qt.BDiagPattern)
-            p.setBrush(brush)
+            p.setPen(QPen(self.drawingRectColor, 1.5 / self.scale))
+            p.setBrush(Qt.NoBrush)
             # p.drawRect(leftTop.x(), leftTop.y(), rectWidth, rectHeight)
             p.drawRect(int(leftTop.x()), int(leftTop.y()), int(rectWidth), int(rectHeight))
 
@@ -1582,7 +1589,8 @@ class Canvas(QWidget):
             return
         elif key == Qt.Key_Alt:
             self._altPressed = True
-            self.overrideCursor(CURSOR_GRAB)
+            if not self._panning:
+                self.overrideCursor(CURSOR_MOVE)
             ev.accept()
             return
         elif key == Qt.Key_Escape and self.current:
@@ -1775,32 +1783,28 @@ class Canvas(QWidget):
     @verified.setter
     def verified(self, value):
         self._verified = bool(value)
-        color = (QColor(184, 239, 38, 128) if value else
-                 QColor(232, 232, 232, 255))
+        self.refreshBackground()
+
+    def refreshBackground(self):
+        color = QColor(colors['CANVAS'])
         palette = self.palette()
         if palette.color(self.backgroundRole()) != color:
             palette.setColor(self.backgroundRole(), color)
             self.setPalette(palette)
         self.setAutoFillBackground(True)
 
-    def currentCursor(self):
-        cursor = QApplication.overrideCursor()
-        if cursor is not None:
-            cursor = cursor.shape()
-        return cursor
-
     def overrideCursor(self, cursor):
-        self._cursor = cursor
-        current = self.currentCursor()
-        if current == cursor:
+        # Keep canvas cursors local; never pop a wait cursor owned by the app.
+        if cursor == CURSOR_MOVE:
+            cursor = small_cursor()
+        if self._cursor == cursor and self.testAttribute(Qt.WA_SetCursor):
             return
-        if current is None:
-            QApplication.setOverrideCursor(cursor)
-        else:
-            QApplication.changeOverrideCursor(cursor)
+        self._cursor = cursor
+        self.setCursor(cursor)
 
     def restoreCursor(self):
-        QApplication.restoreOverrideCursor()
+        self._cursor = CURSOR_DEFAULT
+        self.unsetCursor()
 
     def resetState(self):
         self.clearAgentPreview()

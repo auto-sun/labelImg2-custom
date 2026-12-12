@@ -234,7 +234,7 @@ class ClassFileDialog(MotionDialog):
             self.classNames = read_class_file(path)
         except ClassFileError as error:
             self.statusLabel.setText(u'无法使用：%s' % error)
-            self.statusLabel.setStyleSheet('color: #b00020;')
+            self.statusLabel.setStyleSheet('color: palette(text); font-weight: bold;')
             self.applyButton.setEnabled(False)
             self.removeButton.setEnabled(bool(path))
             return

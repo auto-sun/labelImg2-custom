@@ -1,9 +1,10 @@
 """Embedded task pages; the task manager decides how to handle close requests."""
 from collections import Counter
 from os.path import basename
+import re
 
-from PyQt5.QtCore import QSize, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap
+from PyQt5.QtCore import QRect, QSize, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QKeySequence, QPainter
 from PyQt5.QtWidgets import (
     QAbstractScrollArea, QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
@@ -14,7 +15,8 @@ from PyQt5.QtWidgets import (
 from .agent_review import AgentReviewEditor
 from .agent_image_picker import TaskImagePicker
 from .agent_window import AgentPreview, task_timing_text, update_rework_stats_label, format_duration
-from .lib import generateColorByText, newIcon
+from .workspace_icons import bind_icon
+from .workspace_theme import colors, WorkspaceRows, ui_font
 
 
 TASK_TYPE = {'annotation': 'Annotate images', 'rework': 'Edit existing labels'}
@@ -30,38 +32,24 @@ FRAME_STATE = {
 
 
 WORKSPACE_STYLE = """
-QWidget#agentTabStrip { background: #e9ebee; border-bottom: 1px solid #aab2bb; }
-QTabBar#agentTaskTabs::tab {
-  color: #39434e; background: #e9ebee; border-right: 1px solid #c8cdd3;
-  border-top: 2px solid #e9ebee; padding: 2px 8px; min-height: 22px;
-}
-QTabBar#agentTaskTabs::tab:hover { background: #f2f4f7; }
-QTabBar#agentTaskTabs::tab:selected {
-  color: #153b61; background: #ffffff; border-top: 2px solid #3679b4;
-}
-QToolButton#agentTabClose, QToolButton#agentTabCommand {
-  color: #263a4f; border: 1px solid transparent; border-radius: 2px;
-  background: transparent; padding: 2px 5px;
-}
-QToolButton#agentTabClose { padding: 0; }
-QToolButton#agentTabClose:hover, QToolButton#agentTabClose:focus,
-QToolButton#agentTabCommand:hover, QToolButton#agentTabCommand:focus {
-  background: #dcebf8; border-color: #8caacc;
-}
-QWidget#embeddedTaskPage { background: #f7f8fa; }
-QWidget#taskHeader { background: #f7f8fa; border-bottom: 1px solid #cdd2d8; }
-QLabel#taskDockHeader { background: #e5e8ec; color: #344254; padding: 4px; }
-QLabel#taskStatusBadge { color: #456079; padding: 2px 5px; }
-QLabel#taskStatusBadge[state="running"] { background: #e7f1fc; color: #225588; }
-QLabel#taskStatusBadge[state="queued"] { background: #f8efdc; color: #674a12; }
-QLabel#taskStatusBadge[state="complete"] { background: #e7f3eb; color: #2a5644; }
-QLabel#taskStatusBadge[state="stopped"], QLabel#taskStatusBadge[state="paused"] {
-  background: #f5eae1; color: #674932;
-}
-QListWidget#taskFiles, QListWidget#taskLabels { background: #fbfcfd; border: 1px solid #d1d6dc; }
-QListWidget#taskFiles::item, QListWidget#taskLabels::item { padding: 3px 5px; }
-QListWidget#taskFiles::item:selected { background: #dbeaf8; color: #193650; }
-QLabel#createTaskDescription { color: #516075; }
+QWidget#agentTabStrip, QWidget#embeddedTaskPage, QWidget#taskHeader, QTabBar#agentTaskTabs {{
+    color: {TEXT}; background: {SURFACE}; border: none;
+}}
+QTabBar#agentTaskTabs::tab {{
+    color: {MUTED}; background: transparent; padding: 4px 12px; min-height: 24px;
+    border: none; border-bottom: 2px solid transparent;
+}}
+QTabBar#agentTaskTabs::tab:hover {{ background: {HOVER}; }}
+QTabBar#agentTaskTabs::tab:selected {{ color: {ACCENT}; border-bottom: 2px solid {ACCENT}; }}
+QToolButton#agentTabClose:hover, QToolButton#agentTabCommand:hover {{ background: {HOVER}; }}
+QToolButton#agentTabCommand, QToolButton#agentTabClose {{ border: none; background: transparent; }}
+QWidget#taskSidebar, QSplitter::handle {{ background: {SIDEBAR}; }}
+QLabel#taskDockHeader, QLabel#createTaskDescription, QLabel#taskStatusBadge {{
+    color: {MUTED}; font: 11px "Microsoft YaHei UI";
+}}
+QLabel#taskStatusBadge {{ background: {SIDEBAR}; padding: 4px 8px; border-radius: 4px; }}
+QWidget#embeddedTaskPage QPushButton#taskPrimary {{ background: {ACCENT}; color: {ON_ACCENT}; }}
+QWidget#embeddedTaskPage QPushButton:disabled {{ background: {HOVER}; color: {MUTED}; }}
 """
 
 
@@ -69,6 +57,44 @@ def plain_label(text=''):
     label = QLabel(text)
     label.setTextFormat(Qt.PlainText)
     return label
+
+
+class _MetricRows(QLabel):
+    """Use the existing localized, accessible label as the source of each row."""
+    def __init__(self):
+        super().__init__()
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+    def _rows(self):
+        return re.split(r'\n| · ', self.text()) if self.text() else []
+
+    def sizeHint(self):
+        return QSize(240, len(self._rows()) * (self.fontMetrics().height()+4))
+
+    def minimumSizeHint(self):
+        return QSize(0, self.sizeHint().height())
+
+    def paintEvent(self, event):
+        rows = self._rows()
+        if not rows:
+            return
+        painter = QPainter(self)
+        height = self.height() // len(rows)
+        for i, line in enumerate(rows):
+            rect = QRect(0, i*height, self.width(), height)
+            number = re.search(r'\d|—', line)
+            if number:
+                value = line[number.start():]
+                line = line[:number.start()].rstrip(' :：')
+                painter.setFont(ui_font(numbers=True))
+                painter.setPen(QColor(colors['TEXT']))
+                painter.drawText(rect, Qt.AlignRight | Qt.AlignVCenter, value)
+                rect.adjust(0, 0, -painter.fontMetrics().horizontalAdvance(value)-8, 0)
+            painter.setFont(ui_font())
+            painter.setPen(QColor(colors['MUTED']))
+            painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter,
+                             painter.fontMetrics().elidedText(line, Qt.ElideRight, max(0,rect.width())))
 
 
 def task_picker_hint(tr):
@@ -86,6 +112,9 @@ class TaskTabWorkspace(QWidget):
     closed = pyqtSignal(str)
     activeChanged = pyqtSignal(str)
 
+    def applyTheme(self):
+        self.setStyleSheet(WORKSPACE_STYLE.format(**colors))
+
     def __init__(self, window, main_workspace, docks, tr):
         # A QMainWindow owns its current central widget: take it rather than
         # replacing it in place (which schedules deletion of the main canvas).
@@ -100,7 +129,7 @@ class TaskTabWorkspace(QWidget):
         self._active_task = ''
         self._pages = {}
         self._menu_entries = []
-        self.setStyleSheet(WORKSPACE_STYLE)
+        self.applyTheme()
         self.tabbar = QTabBar()
         self.tabbar.setObjectName('agentTaskTabs')
         self.tabbar.setDrawBase(False)
@@ -113,12 +142,12 @@ class TaskTabWorkspace(QWidget):
         self.tabbar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.new_button = QToolButton()
         self.new_button.setObjectName('agentTabCommand')
-        self.new_button.setIcon(newIcon('plus.svg'))
-        self.new_button.setIconSize(QSize(13, 13))
-        self.new_button.setFixedSize(26, 24)
+        bind_icon(self.new_button, 'plus')
+        self.new_button.setIconSize(QSize(16, 16))
+        self.new_button.setFixedSize(32, 32)
         self.new_button.clicked.connect(self.newRequested)
         self.task_menu_button = QToolButton()
-        self.task_menu_button.setObjectName('agentTabCommand')
+        self.task_menu_button.setObjectName('taskMenu')
         self.task_menu_button.setPopupMode(QToolButton.InstantPopup)
         self.task_menu = QMenu(self.task_menu_button)
         self.task_menu_button.setMenu(self.task_menu)
@@ -126,7 +155,8 @@ class TaskTabWorkspace(QWidget):
         head = QWidget()
         head.setObjectName('agentTabStrip')
         tools = QHBoxLayout(head)
-        tools.setContentsMargins(0, 0, 5, 0)
+        self.commands = tools
+        tools.setContentsMargins(8, 0, 8, 0)
         tools.setSpacing(4)
         tools.addWidget(self.tabbar, 1)
         tools.addWidget(self.new_button)
@@ -202,9 +232,9 @@ class TaskTabWorkspace(QWidget):
             self.tabbar.setTabData(index, task_id)
             button = QToolButton(self.tabbar)
             button.setObjectName('agentTabClose')
-            button.setIcon(newIcon('close-hover.svg'))
-            button.setIconSize(QSize(10, 10))
-            button.setFixedSize(22, 22)
+            bind_icon(button, 'close')
+            button.setIconSize(QSize(16, 16))
+            button.setFixedSize(24, 24)
             button.setFocusPolicy(Qt.StrongFocus)
             button.clicked.connect(lambda _checked=False: self.closeRequested.emit(task_id))
             self.tabbar.setTabButton(index, QTabBar.RightSide, button)
@@ -267,11 +297,9 @@ class TaskTabWorkspace(QWidget):
         if index < 1:
             return
         state = 'delayed' if delayed else meta['state']
-        symbol, color = {'running': ('▶', '#1266b1'), 'paused': ('Ⅱ', '#a56006'),
-                         'complete': ('✓', '#167440'), 'delayed': ('⚠', '#b53831'),
-                         'stopped': ('■', '#6b7280')}.get(state, ('○', '#596780'))
+        symbol = {'running': '▶', 'paused': 'Ⅱ', 'complete': '✓',
+                  'delayed': '!', 'stopped': '■'}.get(state, '○')
         self.tabbar.setTabText(index, symbol + ' ' + meta['name'].replace('&', '&&'))
-        self.tabbar.setTabTextColor(index, QColor(color))
         self.tabbar.setTabToolTip(index, meta['name'] + ' · ' +
                                   self.tr_ui(TASK_STATE.get(state, 'No recent response')))
 
@@ -318,9 +346,9 @@ class _TaskPreview(AgentPreview):
             super().paintEvent(event)
             return
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor('#e9ebee'))
-        painter.setPen(QColor('#536477'))
-        painter.drawText(self.rect().adjusted(15, 10, -15, -10),
+        painter.fillRect(self.rect(), QColor(colors['CANVAS']))
+        painter.setPen(QColor(colors['ON_CANVAS']))
+        painter.drawText(self.rect().adjusted(16, 12, -16, -12),
                          Qt.AlignCenter | Qt.TextWordWrap, self.empty_text)
 
     def clearBoxes(self):
@@ -378,10 +406,9 @@ class TaskTabPage(QWidget):
         self.badge = plain_label()
         self.badge.setObjectName('taskStatusBadge')
         self.progress = QProgressBar()
-        self.progress.setTextVisible(True)
-        self.progress.setMaximumWidth(135)
-        self.progress.setMinimumWidth(45)
-        self.progress.setFixedHeight(max(18, self.fontMetrics().height()+3))
+        self.progress.setObjectName('taskProgress')
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(4)
         self.stop = QPushButton()
         self.stop.setAutoDefault(False)
         self.stop.clicked.connect(self.stopRequested)
@@ -392,15 +419,16 @@ class TaskTabPage(QWidget):
         self.append_button.setAutoDefault(False)
         self.append_button.clicked.connect(self.appendRequested)
         self.edit_image_button = QPushButton()
+        self.edit_image_button.setObjectName('taskPrimary')
         self.edit_image_button.setAutoDefault(False)
         self.edit_image_button.clicked.connect(lambda: self.edit_current())
         header = QWidget()
         header.setObjectName('taskHeader')
         controls = QHBoxLayout(header)
-        controls.setContentsMargins(8, 4, 8, 4)
+        controls.setContentsMargins(16, 4, 12, 8)
+        controls.setSpacing(8)
         controls.addWidget(self.title, 1)
         controls.addWidget(self.badge)
-        controls.addWidget(self.progress)
         controls.addWidget(self.edit_image_button)
         controls.addWidget(self.append_button)
         controls.addWidget(self.stop)
@@ -422,6 +450,8 @@ class TaskTabPage(QWidget):
         browse_layout.addLayout(browse_controls)
         browse_layout.addWidget(self.browse, 1)
         self.review = _TaskReviewEditor()
+        self.review.save_button.setObjectName('taskPrimary')
+        self.review.scroll.setFrameShape(self.review.scroll.NoFrame)
         self.review.returnToLive.connect(self.closeReview)
         self.views = QStackedWidget()
         self.views.addWidget(self.preview)
@@ -450,14 +480,10 @@ class TaskTabPage(QWidget):
         self.stat_heading = plain_label()
         for heading in (self.label_heading, self.stat_heading, self.file_heading):
             heading.setObjectName('taskDockHeader')
-        self.timing = plain_label()
-        self.timing.setWordWrap(True)
-        self.stats = plain_label()
-        self.activity = plain_label()
-        self.activity.setWordWrap(True)
-        self.stats.setWordWrap(True)
-        self.rework_stats = plain_label()
-        self.rework_stats.setWordWrap(True)
+        self.timing = _MetricRows()
+        self.stats = _MetricRows()
+        self.activity = _MetricRows()
+        self.rework_stats = _MetricRows()
         self.rework_stats.hide()
         self.more = QToolButton()
         self.more.setText('⋯')
@@ -469,8 +495,8 @@ class TaskTabPage(QWidget):
         controls.addWidget(self.more)
         self.prev_image_button = QToolButton()
         self.next_image_button = QToolButton()
-        self.prev_image_button.setIcon(newIcon('previous.svg'))
-        self.next_image_button.setIcon(newIcon('next.svg'))
+        bind_icon(self.prev_image_button, 'prev')
+        bind_icon(self.next_image_button, 'next')
         self.prev_image_button.clicked.connect(lambda: self.navigate(-1))
         self.next_image_button.clicked.connect(lambda: self.navigate(1))
         file_controls = QHBoxLayout()
@@ -478,14 +504,18 @@ class TaskTabPage(QWidget):
         file_controls.addWidget(self.prev_image_button)
         file_controls.addWidget(self.next_image_button)
         sidebar = QWidget()
-        sidebar.setMinimumWidth(155)
+        sidebar.setObjectName('taskSidebar')
+        sidebar.setMinimumWidth(208)
+        WorkspaceRows(self.labels, 'labels')
+        WorkspaceRows(self.files, 'taskFiles')
         panel = QVBoxLayout(sidebar)
-        panel.setContentsMargins(3, 0, 3, 0)
-        panel.setSpacing(3)
+        panel.setContentsMargins(12, 8, 12, 8)
+        panel.setSpacing(8)
         panel.addWidget(self.label_heading)
         panel.addWidget(self.labels, 5)
         panel.addWidget(self.stat_heading)
         panel.addWidget(self.stats)
+        panel.addWidget(self.progress)
         panel.addWidget(self.timing)
         panel.addWidget(self.activity)
         panel.addWidget(self.rework_stats)
@@ -497,10 +527,11 @@ class TaskTabPage(QWidget):
         split.addWidget(sidebar)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 1)
-        split.setSizes([760, 240])
+        split.setHandleWidth(4)
+        split.setSizes([760, 288])
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
+        layout.setSpacing(0)
         layout.addWidget(header)
         layout.addWidget(self.review_hint)
         layout.addWidget(split, 1)
@@ -587,13 +618,10 @@ class TaskTabPage(QWidget):
         self.labels.clear()
         if empty_text is not None:
             item = QListWidgetItem(empty_text, self.labels)
-            item.setForeground(QColor('#626c78'))
+            item.setForeground(QColor(colors['MUTED']))
         for label, count in counts.items():
             item = QListWidgetItem(f'{label} ({count})', self.labels)
             item.setToolTip(label)
-            swatch = QPixmap(10, 10)
-            swatch.fill(generateColorByText(label))
-            item.setIcon(QIcon(swatch))
 
     def setFiles(self, relative_paths):
         names = list(relative_paths)
@@ -631,7 +659,6 @@ class TaskTabPage(QWidget):
         self.browse_live.setVisible(item is not None and self.preview.image is not None)
         if item is not None:
             item.setText('▶ ' + self._paths[active_seq])
-            item.setBackground(QColor('#e7f1fc'))
             if self._browse_row is not None and not self._browse_pinned:
                 self.closeReview()
         if self.views.currentWidget() is self.preview and old_row != active_seq:
@@ -644,8 +671,6 @@ class TaskTabPage(QWidget):
         status = FRAME_STATE.get(state)
         item.setText((tr(status) + ' · ' if status else '') + self._paths[row])
         item.setData(Qt.UserRole, state)
-        color = {'annotated': '#eaf3ed', 'empty': '#edf2f0', 'review': '#fae8e7'}.get(state)
-        item.setBackground(QColor(color or '#fbfcfd'))
         if state in self.REVIEWABLE_STATES:
             item.setToolTip(self._paths[row] + '\n' + tr('Open in task window to review'))
         else:

@@ -800,9 +800,9 @@ class MainWindow(QMainWindow, WindowMixin):
         self.tools = self.toolbar('Tools')
         self.editTools = self.toolbar('Drawing')
         self._toolbarLayoutPending = False
-        self.actions.beginner = (open, opendir, openAnnotationDir,
+        self.actions.beginner = (open, opendir, openAnnotationDir, None,
             singleAutoAnnotate, autoAnnotate,
-            autoAnnotationConfidenceControl, verify, save,
+            autoAnnotationConfidenceControl, None, verify, save,
             createEmptyAnnotation)
         self.actions.drawingToolbar = (
             boxTypeControl, create, createSo, createRo, copy, delete, None,
@@ -4997,9 +4997,8 @@ def get_main_app(argv=[]):
     configure_application_display()
     app = QApplication(argv)
     if sys.platform == 'win32':
-        # Qt 5 can pick an 18 pt legacy desktop font on mixed-DPI Windows
-        # even while the native menu uses the correct 9 pt UI font.
-        app.setFont(app.font('QMenuBar'))
+        from libs.workspace_theme import ui_font
+        app.setFont(ui_font())
     
     app.setApplicationName(__appname__)
     app.setWindowIcon(newIcon("tag-black-shape.svg"))

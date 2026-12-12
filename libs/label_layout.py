@@ -1,6 +1,7 @@
 """Label-only layout in painter coordinates; the annotation geometry never moves."""
 from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import QFontMetricsF, QPen
+from .workspace_theme import draw_chip
 
 
 class LabelLayout:
@@ -12,6 +13,7 @@ class LabelLayout:
         self.occupied = {}
         self.step = None
         self.pending = []
+        self.active = set()
 
     def place(self, anchor, width, height):
         a = self.area
@@ -48,15 +50,19 @@ class LabelLayout:
         self.occupied.setdefault(row, []).append(best)
         return best
 
-    def add(self, painter, anchor, text):
+    def add(self, painter, anchor, text, active=False):
         if self.transform is not None:
             anchor = self.transform.map(anchor)
         font = painter.font()
         metrics = QFontMetricsF(font, painter.device())
-        height = max(.01, metrics.height() + 1)
-        width = max(1, int(self.area.width()-4))
+        height = metrics.height() + 4
+        width = max(1, int(self.area.width()-24))
         text = metrics.elidedText(text, Qt.ElideRight, width)
-        rect = self.place(anchor, metrics.horizontalAdvance(text)+4, height)
+        if not text or height > self.area.height():
+            return
+        rect = self.place(anchor, metrics.horizontalAdvance(text)+24, height)
+        if active:
+            self.active.add(len(self.pending))
         self.pending.append((anchor, rect, text, font, painter.pen().color()))
 
     def paint(self, painter):
@@ -68,8 +74,7 @@ class LabelLayout:
                 painter.setPen(QPen(color, 0))
                 painter.drawLine(anchor, QPointF(max(rect.left(), min(anchor.x(), rect.right())),
                                                   max(rect.top(), min(anchor.y(), rect.bottom()))))
-        for _, rect, text, font, color in self.pending:
-            painter.setPen(color)
+        for i, (_, rect, text, font, color) in enumerate(self.pending):
             painter.setFont(font)
-            painter.drawText(rect, Qt.AlignCenter | Qt.TextSingleLine, text)
+            draw_chip(painter, rect, text, color, i in self.active)
         painter.restore()
